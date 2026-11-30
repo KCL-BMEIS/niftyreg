@@ -8,6 +8,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Unit test analysis script
+        run: python3 -m unittest discover -s .github -p test_code_analysis.py -v
+
       - name: Install Cppcheck
         run: |
           sudo apt-get update && sudo apt-get install -y libpcre3-dev
