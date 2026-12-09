@@ -60,6 +60,22 @@ void reg_tool_ReadAffineFile(mat44 *mat,
         }
         absoluteReference.m[3][3] = absoluteFloating.m[3][3] = 1.0;
 
+        // FLIRT works in FSL "scaled voxel" coordinates, whose x axis is flipped, x' = (nx-1-i)*dx, whenever
+        // the voxel-to-world matrix has a positive determinant (neurological storage, e.g. RAS images).
+        // Without the flip the conversion is only right for negative-determinant (radiological) images
+        auto applyFslFlip = [](mat44& scaledVoxel, const mat44& voxelToWorld, const int nx) {
+            const mat33 orientation = Mat44ToMat33(&voxelToWorld);
+            if (nifti_mat33_determ(orientation) > 0) {
+                mat44 flip;
+                Mat44Eye(&flip);
+                flip.m[0][0] = -1;
+                flip.m[0][3] = static_cast<float>(nx - 1);
+                scaledVoxel = scaledVoxel * flip;
+            }
+        };
+        applyFslFlip(absoluteReference, *referenceMatrix, referenceImage->nx);
+        applyFslFlip(absoluteFloating, *floatingMatrix, floatingImage->nx);
+
         NR_DEBUG("An flirt affine file is assumed and is converted to a real word affine matrix");
         NR_MAT44_DEBUG(*mat, "Matrix read from the input file");
         NR_MAT44_DEBUG(*referenceMatrix, "Reference Matrix");
