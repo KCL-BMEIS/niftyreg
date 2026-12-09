@@ -2623,6 +2623,9 @@ void reg_defField_getJacobianMap2D(nifti_image *deformationField,
       for(x=0; x<deformationField->nx-1; ++x)
       {
          memset(&jacobianMatrix,0,sizeof(mat33));
+         // The 2D Jacobian lives in a 3x3 matrix: without the unit z term its determinant is always 0
+         // (as in the spline 2D path)
+         jacobianMatrix.m[2][2]=1.f;
 
          for(b=0; b<2; ++b)
          {

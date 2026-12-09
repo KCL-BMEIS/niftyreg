@@ -369,3 +369,64 @@ TEST_CASE("reg_average and reg_tools work in real intensity units", "[apps][inte
         REQUIRE_THAT(result.output, ContainsSubstring("rounded to the nearest integer"));
     }
 }
+
+namespace {
+
+// A stationary velocity of +1 mm along x on a 12^3 grid, stored either as a deformation velocity field
+// (positions) or as a displacement velocity field (displacements)
+std::string WriteVelocity(const ScratchDir& scratch, const std::string& name, const bool asDisplacement) {
+    NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+    setIdentitySform(reference);
+    NiftiImage field = CreateDeformationField(reference);
+    mat44 shift;
+    Mat44Eye(&shift);
+    shift.m[0][3] = 1.f;
+    reg_affine_getDeformationField(&shift, field, false, nullptr);
+    field->intent_p1 = DEF_VEL_FIELD;
+    field->intent_p2 = 6;   // squaring steps
+    if (asDisplacement) reg_getDisplacementFromDeformation(field);
+    const std::string file = scratch.File(name);
+    reg_io_WriteImageFile(field, file.c_str());
+    return file;
+}
+
+// The x displacement at the centre voxel of a deformation or displacement field file
+float CentreDisplacementX(const std::string& file, const bool isDeformation) {
+    const NiftiImage field = reg_io_ReadImageFile(file.c_str());
+    const size_t centre = (static_cast<size_t>(6) * field->ny + 6) * field->nx + 6;
+    const float value = static_cast<const float*>(field->data)[centre];
+    return isDeformation ? value - 6.f : value;
+}
+
+} // namespace
+
+TEST_CASE("reg_transform treats a displacement velocity field like a deformation velocity field", "[apps][transform]") {
+    // Every DISP_VEL_FIELD branch used to convert the wrong image (or in the wrong direction): -def/-disp,
+    // -land and -comp aborted, and -flow silently wrote a wrong field
+    const ScratchDir scratch;
+    NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+    setIdentitySform(reference);
+    const std::string ref = scratch.File("ref.nii");
+    reg_io_WriteImageFile(reference, ref.c_str());
+    for (const bool asDisplacement : { false, true }) {
+        SECTION(asDisplacement ? "DISP_VEL_FIELD" : "DEF_VEL_FIELD") {
+            const std::string velocity = WriteVelocity(scratch, "velocity.nii", asDisplacement);
+            const std::string out = scratch.File("out.nii");
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-disp", velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, false) - 1.f) < 1e-4f);
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-flow", velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, true) - 1.f) < 1e-4f);
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-comp", velocity, velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, true) - 2.f) < 1e-4f);
+            const std::string landmarks = scratch.File("landmarks.txt"), warped = scratch.File("warped.txt");
+            { std::ofstream file(landmarks); file << "5 5 5\n"; }
+            RequireCompleted(Run(scratch, "reg_transform", { "-land", velocity, landmarks, warped }), warped);
+            std::ifstream result(warped);
+            float x = 0, y = 0, z = 0;
+            result >> x >> y >> z;
+            REQUIRE(std::abs(x - 6.f) < 1e-4f);
+            REQUIRE(std::abs(y - 5.f) < 1e-4f);
+            REQUIRE(std::abs(z - 5.f) < 1e-4f);
+        }
+    }
+}

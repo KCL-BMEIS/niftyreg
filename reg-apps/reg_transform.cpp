@@ -380,10 +380,11 @@ int main(int argc, char **argv) {
                 case DISP_VEL_FIELD:
                     NR_INFO("The specified transformation is a displacement velocity field:");
                     NR_INFO(inputTransformationImage->fname);
-                    // The current input transformation is copied and converted
+                    // The current input transformation is copied and converted: the input holds
+                    // displacements and the output flow field holds deformations
                     memcpy(outputTransformationImage->data, inputTransformationImage->data,
                            outputTransformationImage->nvox * outputTransformationImage->nbyper);
-                    reg_getDisplacementFromDeformation(outputTransformationImage);
+                    reg_getDeformationFromDisplacement(outputTransformationImage);
                     break;
                 case SPLINE_VEL_GRID:
                     NR_INFO("The specified transformation is a spline velocity parametrisation:");
@@ -447,8 +448,8 @@ int main(int argc, char **argv) {
                 case DISP_VEL_FIELD:
                     NR_INFO("The specified transformation is a displacement velocity field:");
                     NR_INFO(inputTransformationImage->fname);
-                    // The input transformation is converted into a def flow
-                    reg_getDeformationFromDisplacement(outputTransformationImage);
+                    // The input transformation is converted into a def flow, which the exponentiation requires
+                    reg_getDeformationFromDisplacement(inputTransformationImage);
                     // The flow field is exponentiated
                     reg_defField_getDeformationFieldFromFlowField(inputTransformationImage,
                                                                   outputTransformationImage,
@@ -658,7 +659,8 @@ int main(int argc, char **argv) {
             case DISP_VEL_FIELD:
                 NR_INFO("Transformation 1 is a displacement field velocity:");
                 NR_INFO(input1TransImage->fname);
-                reg_getDeformationFromDisplacement(output1TransImage);
+                // The input is converted into a def flow, which the exponentiation requires
+                reg_getDeformationFromDisplacement(input1TransImage);
                 reg_defField_getDeformationFieldFromFlowField(input1TransImage,
                                                               output1TransImage,
                                                               false); // the number of step is not automatically updated
@@ -891,8 +893,8 @@ int main(int argc, char **argv) {
             case DISP_VEL_FIELD:
                 NR_INFO("The specified transformation is a displacement velocity field:");
                 NR_INFO(inputTransformationImage->fname);
-                // The input transformation is converted into a def flow
-                reg_getDeformationFromDisplacement(deformationFieldImage);
+                // The input transformation is converted into a def flow, which the exponentiation requires
+                reg_getDeformationFromDisplacement(inputTransformationImage);
                 // The flow field is exponentiated
                 reg_defField_getDeformationFieldFromFlowField(inputTransformationImage,
                                                               deformationFieldImage,

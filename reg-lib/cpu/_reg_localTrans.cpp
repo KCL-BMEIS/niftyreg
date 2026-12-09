@@ -2308,10 +2308,10 @@ void reg_defField_compose2D(const nifti_image *deformationField,
     const mat44 *df_real2Voxel;
     const mat44 *df_voxel2Real;
     if (deformationField->sform_code > 0) {
-        df_real2Voxel = &dfToUpdate->sto_ijk;
+        df_real2Voxel = &deformationField->sto_ijk;
         df_voxel2Real = &deformationField->sto_xyz;
     } else {
-        df_real2Voxel = &dfToUpdate->qto_ijk;
+        df_real2Voxel = &deformationField->qto_ijk;
         df_voxel2Real = &deformationField->qto_xyz;
     }
 
@@ -3029,7 +3029,7 @@ void reg_defFieldInvert3D(nifti_image *inputDeformationField,
     center[1] = static_cast<float>(inputDeformationField->ny / 2);
     center[2] = static_cast<float>(inputDeformationField->nz / 2);
     Mat44Mul(*InXYZMatrix, center, center2);
-    FastWarp<float>(center2[0], center2[1], center2[2], inputDeformationField, &centerout[0], &centerout[1], &centerout[2]);
+    FastWarp<DataType>(center2[0], center2[1], center2[2], inputDeformationField, &centerout[0], &centerout[1], &centerout[2]);
     delta[0] = center2[0] - centerout[0];
     delta[1] = center2[1] - centerout[1];
     delta[2] = center2[2] - centerout[2];
@@ -3106,6 +3106,7 @@ void reg_defFieldInvert(nifti_image *inputDeformationField,
     case NIFTI_TYPE_FLOAT64:
         reg_defFieldInvert3D<double>
             (inputDeformationField, outputDeformationField, tolerance);
+        break;
     default:
         NR_FATAL_ERROR("Deformation field pixel type is unsupported");
     }
