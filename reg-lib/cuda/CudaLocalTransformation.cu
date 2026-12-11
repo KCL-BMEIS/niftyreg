@@ -329,8 +329,11 @@ void ComputeApproxJacobianValues(const nifti_image *controlPointImage,
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
     auto controlPointTexture = Cuda::CreateTextureObject(controlPointImageCuda, controlPointNumber, cudaChannelFormatKindFloat, 4);
 
-    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
+    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion.
+    // Same matrix as the CPU (reg_cubic_spline_jacobian2D/3D); the voxel-to-real one would scale every
+    // determinant by the grid spacing to the power of the dimension, so -jl would see an identity grid
+    // as a large expansion and push the transformation towards compression
+    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
 
     // The Jacobian matrix is computed for every control point
     if (controlPointImage->nz > 1) {
@@ -362,11 +365,19 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 referenceImageDims = make_int3(referenceImage->nx, referenceImage->ny, referenceImage->nz);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
-    const float3 controlPointSpacing = make_float3(controlPointImage->dx, controlPointImage->dy, controlPointImage->dz);
+    // The kernels locate each reference voxel in the grid from its voxel index, so the spacing has to be
+    // in reference voxels, as in the gradient and folding kernels and on the CPU; the spacing in mm is
+    // only right for a reference with 1 mm voxels
+    const float3 controlPointVoxelSpacing = make_float3(controlPointImage->dx / referenceImage->dx,
+                                                        controlPointImage->dy / referenceImage->dy,
+                                                        controlPointImage->dz / referenceImage->dz);
     auto controlPointTexture = Cuda::CreateTextureObject(controlPointImageCuda, controlPointNumber, cudaChannelFormatKindFloat, 4);
 
-    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
+    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion.
+    // Same matrix as the CPU (reg_cubic_spline_jacobian2D/3D); the voxel-to-real one would scale every
+    // determinant by the grid spacing to the power of the dimension, so -jl would see an identity grid
+    // as a large expansion and push the transformation towards compression
+    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
 
     // The Jacobian matrix is computed for every voxel
     if (controlPointImage->nz > 1) {
@@ -377,7 +388,7 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
         // 8 floats of shared memory are allocated per thread
         const unsigned sharedMemSize = blocks * 8 * sizeof(float);
         GetJacobianValues3d<<<gridDims, blockDims, sharedMemSize>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
-                                                                    controlPointImageDims, controlPointSpacing, referenceImageDims,
+                                                                    controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
                                                                     (unsigned)voxelNumber, reorientation);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     } else {
@@ -386,7 +397,7 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
         const dim3 gridDims(grids, grids, 1);
         const dim3 blockDims(blocks, 1, 1);
         GetJacobianValues2d<<<gridDims, blockDims>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
-                                                     controlPointImageDims, controlPointSpacing, referenceImageDims,
+                                                     controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
                                                      (unsigned)voxelNumber, reorientation);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     }
@@ -457,8 +468,9 @@ void GetJacobianPenaltyTermGradient(const nifti_image *referenceImage,
         ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
     }
 
-    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
+    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion,
+    // as on the CPU (reg_spline_jacobianDetGradient*, reg_spline_correctFolding*)
+    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
 
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
@@ -526,22 +538,27 @@ double CorrectFolding(const nifti_image *referenceImage,
                       const bool approx) {
     auto blockSize = CudaContext::GetBlockSize();
 
-    // The Jacobian matrices and determinants are computed
+    // The Jacobian matrices and determinants are computed, as 3x3 matrices in 3D and 2x2 matrices in 2D
+    const bool is3d = controlPointImage->nz > 1;
+    const unsigned matrixSize = is3d ? 9 : 4;
     float *jacobianMatricesCuda, *jacobianDetCuda;
     size_t jacobianDetSize, jacNumber;
     double jacSum;
     if (approx) {
         jacNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
-        jacSum = (controlPointImage->nx - 2) * (controlPointImage->ny - 2) * (controlPointImage->nz - 2);
+        // Only the interior nodes carry a Jacobian; in 2D there is no z border to exclude
+        jacSum = (controlPointImage->nx - 2) * (controlPointImage->ny - 2);
+        if (controlPointImage->nz > 1)
+            jacSum *= controlPointImage->nz - 2;
         jacobianDetSize = jacNumber * sizeof(float);
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, 9 * jacobianDetSize));
+        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, matrixSize * jacobianDetSize));
         NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacobianDetSize));
         ComputeApproxJacobianValues(controlPointImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
     } else {
         jacNumber = NiftiImage::calcVoxelNumber(referenceImage, 3);
         jacSum = static_cast<double>(jacNumber);
         jacobianDetSize = jacNumber * sizeof(float);
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, 9 * jacobianDetSize));
+        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, matrixSize * jacobianDetSize));
         NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacobianDetSize));
         ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
     }
@@ -570,36 +587,47 @@ double CorrectFolding(const nifti_image *referenceImage,
         return penaltyTermValue;
     }
 
-    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
+    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion,
+    // as on the CPU (reg_spline_jacobianDetGradient*, reg_spline_correctFolding*)
+    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
 
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
-    const float3 controlPointSpacing = make_float3(controlPointImage->dx, controlPointImage->dy, controlPointImage->dz);
     auto jacobianDeterminantTexture = Cuda::CreateTextureObject(jacobianDetCuda, jacNumber, cudaChannelFormatKindFloat, 1);
-    auto jacobianMatricesTexture = Cuda::CreateTextureObject(jacobianMatricesCuda, 9 * jacNumber, cudaChannelFormatKindFloat, 1);
+    auto jacobianMatricesTexture = Cuda::CreateTextureObject(jacobianMatricesCuda, matrixSize * jacNumber, cudaChannelFormatKindFloat, 1);
     if (approx) {
-        const unsigned blocks = blockSize->ApproxCorrectFolding3d;
+        const unsigned blocks = is3d ? blockSize->ApproxCorrectFolding3d : blockSize->ApproxCorrectFolding2d;
         const unsigned grids = Ceil<unsigned>(sqrtf((float)controlPointNumber / (float)blocks));
         const dim3 gridDims(grids, grids, 1);
         const dim3 blockDims(blocks, 1, 1);
-        ApproxCorrectFolding3d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
-                                                        *jacobianMatricesTexture, controlPointImageDims,
-                                                        controlPointSpacing, (unsigned)controlPointNumber, reorientation);
+        if (is3d)
+            ApproxCorrectFolding3d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                            *jacobianMatricesTexture, controlPointImageDims,
+                                                            (unsigned)controlPointNumber, reorientation);
+        else
+            ApproxCorrectFolding2d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                            *jacobianMatricesTexture, controlPointImageDims,
+                                                            (unsigned)controlPointNumber, reorientation);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     } else {
         const int3 referenceImageDims = make_int3(referenceImage->nx, referenceImage->ny, referenceImage->nz);
         const float3 controlPointVoxelSpacing = make_float3(controlPointImage->dx / referenceImage->dx,
                                                             controlPointImage->dy / referenceImage->dy,
                                                             controlPointImage->dz / referenceImage->dz);
-        const unsigned blocks = blockSize->CorrectFolding3d;
+        const unsigned blocks = is3d ? blockSize->CorrectFolding3d : blockSize->CorrectFolding2d;
         const unsigned grids = Ceil<unsigned>(sqrtf((float)controlPointNumber / (float)blocks));
         const dim3 gridDims(grids, grids, 1);
         const dim3 blockDims(blocks, 1, 1);
-        CorrectFolding3d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
-                                                  *jacobianMatricesTexture, controlPointImageDims, controlPointSpacing,
-                                                  controlPointVoxelSpacing, (unsigned)controlPointNumber,
-                                                  referenceImageDims, reorientation);
+        if (is3d)
+            CorrectFolding3d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                      *jacobianMatricesTexture, controlPointImageDims,
+                                                      controlPointVoxelSpacing, (unsigned)controlPointNumber,
+                                                      referenceImageDims, reorientation);
+        else
+            CorrectFolding2d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                      *jacobianMatricesTexture, controlPointImageDims,
+                                                      controlPointVoxelSpacing, (unsigned)controlPointNumber,
+                                                      referenceImageDims, reorientation);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     }
     NR_CUDA_SAFE_CALL(cudaFree(jacobianDetCuda));

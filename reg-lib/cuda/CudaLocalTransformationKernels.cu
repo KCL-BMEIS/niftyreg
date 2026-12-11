@@ -1069,11 +1069,57 @@ __global__ void ComputeJacGradient3d(float4 *gradient,
     }
 }
 /* *************************************************************** */
+__global__ void ApproxCorrectFolding2d(float4 *controlPointGrid,
+                                       cudaTextureObject_t jacobianDeterminantTexture,
+                                       cudaTextureObject_t jacobianMatricesTexture,
+                                       const int3 controlPointImageDims,
+                                       const unsigned controlPointNumber,
+                                       const mat33 reorientation) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<false>(tid, controlPointImageDims);
+
+        float2 foldingCorrection{};
+        for (int pixelY = y - 1; pixelY < y + 2; ++pixelY) {
+            if (0 < pixelY && pixelY < controlPointImageDims.y - 1) {
+                for (int pixelX = x - 1; pixelX < x + 2; ++pixelX) {
+                    if (0 < pixelX && pixelX < controlPointImageDims.x - 1) {
+                        int jacIndex = pixelY * controlPointImageDims.x + pixelX;
+                        const float detJac = tex1Dfetch<float>(jacobianDeterminantTexture, jacIndex);
+                        if (detJac <= 0.f) {
+                            float jacobianMatrix[4];
+                            jacIndex *= 4;
+                            jacobianMatrix[0] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[1] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[2] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[3] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex);
+
+                            float xBasis, xFirst, yBasis, yFirst;
+                            GetBSplineBasisValue(0.f, x - pixelX + 1, &xBasis, &xFirst);
+                            GetBSplineBasisValue(0.f, y - pixelY + 1, &yBasis, &yFirst);
+                            GetJacobianGradientValues2d(jacobianMatrix, 1.f, xFirst * yBasis, xBasis * yFirst, &foldingCorrection);
+                        }
+                    }
+                }
+            }
+        }
+        // Same test and 1/5 mm step as the 3D kernel and the CPU (reg_spline_correctFolding2D)
+        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f) {
+            const float2 gradient = {
+                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
+                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
+            };
+            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
+            if (norm > 0.f)
+                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
+        }
+    }
+}
+/* *************************************************************** */
 __global__ void ApproxCorrectFolding3d(float4 *controlPointGrid,
                                        cudaTextureObject_t jacobianDeterminantTexture,
                                        cudaTextureObject_t jacobianMatricesTexture,
                                        const int3 controlPointImageDims,
-                                       const float3 controlPointSpacing,
                                        const unsigned controlPointNumber,
                                        const mat33 reorientation) {
     const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1120,16 +1166,71 @@ __global__ void ApproxCorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        if (foldingCorrection.x != 0.f && foldingCorrection.y != 0.f && foldingCorrection.z != 0.f) {
+        // Any non-zero component means the node touches a fold; requiring all three would leave
+        // axis-aligned folds uncorrected. The step is 1/5 mm along the correction direction, as on the CPU
+        // (reg_spline_correctFolding3D), so both platforms move the grid identically
+        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f || foldingCorrection.z != 0.f) {
             const float3 gradient = {
                 reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
                 reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
                 reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
             };
             const float norm = 5 * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x * controlPointSpacing.x / norm,
-                                                                        gradient.y * controlPointSpacing.y / norm,
-                                                                        gradient.z * controlPointSpacing.z / norm, 0.f);
+            if (norm > 0.f)
+                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
+        }
+    }
+}
+/* *************************************************************** */
+__global__ void CorrectFolding2d(float4 *controlPointGrid,
+                                 cudaTextureObject_t jacobianDeterminantTexture,
+                                 cudaTextureObject_t jacobianMatricesTexture,
+                                 const int3 controlPointImageDims,
+                                 const float3 controlPointVoxelSpacing,
+                                 const unsigned controlPointNumber,
+                                 const int3 referenceImageDims,
+                                 const mat33 reorientation) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<false>(tid, controlPointImageDims);
+
+        float2 foldingCorrection{};
+        for (int pixelY = Ceil<int>((y - 3) * controlPointVoxelSpacing.y); pixelY < Ceil<int>((y + 1) * controlPointVoxelSpacing.y); ++pixelY) {
+            if (-1 < pixelY && pixelY < referenceImageDims.y) {
+                for (int pixelX = Ceil<int>((x - 3) * controlPointVoxelSpacing.x); pixelX < Ceil<int>((x + 1) * controlPointVoxelSpacing.x); ++pixelX) {
+                    if (-1 < pixelX && pixelX < referenceImageDims.x) {
+                        int jacIndex = pixelY * referenceImageDims.x + pixelX;
+                        const float detJac = tex1Dfetch<float>(jacobianDeterminantTexture, jacIndex);
+                        if (detJac <= 0.f) {
+                            float jacobianMatrix[4];
+                            jacIndex *= 4;
+                            jacobianMatrix[0] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[1] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[2] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[3] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex);
+
+                            float xBasis, xFirst, yBasis, yFirst;
+                            int pre = (int)((float)pixelX / controlPointVoxelSpacing.x);
+                            float basis = (float)pixelX / controlPointVoxelSpacing.x - (float)pre;
+                            GetBSplineBasisValue(basis, x - pre, &xBasis, &xFirst);
+                            pre = (int)((float)pixelY / controlPointVoxelSpacing.y);
+                            basis = (float)pixelY / controlPointVoxelSpacing.y - (float)pre;
+                            GetBSplineBasisValue(basis, y - pre, &yBasis, &yFirst);
+                            GetJacobianGradientValues2d(jacobianMatrix, 1.f, xFirst * yBasis, xBasis * yFirst, &foldingCorrection);
+                        }
+                    }
+                }
+            }
+        }
+        // Same test and 1/5 mm step as the 3D kernel and the CPU (reg_spline_correctFolding2D)
+        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f) {
+            const float2 gradient = {
+                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
+                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
+            };
+            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
+            if (norm > 0.f)
+                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
         }
     }
 }
@@ -1138,7 +1239,6 @@ __global__ void CorrectFolding3d(float4 *controlPointGrid,
                                  cudaTextureObject_t jacobianDeterminantTexture,
                                  cudaTextureObject_t jacobianMatricesTexture,
                                  const int3 controlPointImageDims,
-                                 const float3 controlPointSpacing,
                                  const float3 controlPointVoxelSpacing,
                                  const unsigned controlPointNumber,
                                  const int3 referenceImageDims,
@@ -1193,16 +1293,18 @@ __global__ void CorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        if (foldingCorrection.x != 0.f && foldingCorrection.y != 0.f && foldingCorrection.z != 0.f) {
+        // Any non-zero component means the node touches a fold; requiring all three would leave
+        // axis-aligned folds uncorrected. The step is 1/5 mm along the correction direction, as on the CPU
+        // (reg_spline_correctFolding3D), so both platforms move the grid identically
+        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f || foldingCorrection.z != 0.f) {
             const float3 gradient = {
                 reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
                 reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
                 reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
             };
             const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x * controlPointSpacing.x / norm,
-                                                                        gradient.y * controlPointSpacing.y / norm,
-                                                                        gradient.z * controlPointSpacing.z / norm, 0.f);
+            if (norm > 0.f)
+                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
         }
     }
 }

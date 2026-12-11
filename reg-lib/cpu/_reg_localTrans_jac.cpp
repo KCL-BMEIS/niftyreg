@@ -2037,14 +2037,15 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
                foldingCorrection[0]=foldingCorrection[1]=0;
                correctFolding=false;
 
-               // Loop over all the control points in the surrounding area
-
-               for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Floor<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+               // Loop over the voxels the node influences, i.e. those whose first node lies in [y-3, y],
+               // so pixel/spacing in [y-3, y+1). The upper bound is a Ceil: with a Floor the last voxel
+               // is skipped whenever the spacing is not a whole number of voxels
+               for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
                {
                   if(pixelY>-1 && pixelY<referenceImage->ny)
                   {
 
-                     for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Floor<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                     for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
                      {
                         if(pixelX>-1 && pixelX<referenceImage->nx)
                         {
@@ -2306,18 +2307,20 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
                   foldingCorrection[0]=foldingCorrection[1]=foldingCorrection[2]=0;
                   correctFolding=false;
 
-                  // Loop over all the control points in the surrounding area
-                  for(pixelZ=Ceil<int>((z-3)*gridVoxelSpacing[2]); pixelZ<Floor<int>((z+1)*gridVoxelSpacing[2]); pixelZ++)
+                  // Loop over the voxels the node influences, i.e. those whose first node lies in [z-3, z],
+                  // so pixel/spacing in [z-3, z+1). The upper bound is a Ceil: with a Floor the last voxel
+                  // is skipped whenever the spacing is not a whole number of voxels
+                  for(pixelZ=Ceil<int>((z-3)*gridVoxelSpacing[2]); pixelZ<Ceil<int>((z+1)*gridVoxelSpacing[2]); pixelZ++)
                   {
                      if(pixelZ>-1 && pixelZ<referenceImage->nz)
                      {
 
-                        for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Floor<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+                        for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
                         {
                            if(pixelY>-1 && pixelY<referenceImage->ny)
                            {
 
-                              for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Floor<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                              for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
                               {
                                  if(pixelX>-1 && pixelX<referenceImage->nx)
                                  {

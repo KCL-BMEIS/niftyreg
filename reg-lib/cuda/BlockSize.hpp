@@ -23,7 +23,9 @@ struct BlockSize {
     unsigned ComputeApproxJacGradient3d;
     unsigned ComputeJacGradient2d;
     unsigned ComputeJacGradient3d;
+    unsigned ApproxCorrectFolding2d;
     unsigned ApproxCorrectFolding3d;
+    unsigned CorrectFolding2d;
     unsigned CorrectFolding3d;
 };
 /* *************************************************************** */
@@ -38,7 +40,9 @@ struct BlockSize100: public BlockSize {
         ComputeApproxJacGradient3d = 256; // 32 reg - 384 smem - 144 cmem
         ComputeJacGradient2d = 384; // 21 reg - 24 smem - 64 cmem
         ComputeJacGradient3d = 256; // 32 reg - 24 smem - 64 cmem
+        ApproxCorrectFolding2d = 384;
         ApproxCorrectFolding3d = 256; // 32 reg - 24 smem - 24 cmem
+        CorrectFolding2d = 384;
         CorrectFolding3d = 256; // 31 reg - 24 smem - 32 cmem
         NR_FUNC_CALLED();
     }
@@ -55,7 +59,9 @@ struct BlockSize300: public BlockSize {
         ComputeApproxJacGradient3d = 768; // 38 reg
         ComputeJacGradient2d = 768; // 34 reg
         ComputeJacGradient3d = 768; // 37 reg
+        ApproxCorrectFolding2d = 768;
         ApproxCorrectFolding3d = 768; // 34 reg
+        CorrectFolding2d = 768;
         CorrectFolding3d = 768; // 34 reg
         NR_FUNC_CALLED();
     }
