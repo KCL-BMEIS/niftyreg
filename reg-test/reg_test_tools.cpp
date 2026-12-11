@@ -3,6 +3,9 @@
 
 #include "reg_test_common.h"
 #include "_reg_tools.h"
+#include "_reg_ReadWriteImage.h"
+#include <chrono>
+#include <filesystem>
 #include <set>
 
 /*
@@ -83,6 +86,40 @@ TEST_CASE("Tools: image arithmetic", "[unit]") {
     }
 }
 
+TEST_CASE("Tools: values stored into integer images are rounded and clamped", "[unit]") {
+    // Resampled and computed values written into an integer image are rounded to the nearest integer
+    // (a cast would truncate toward zero: a -0.5 bias on average and eroded partial-volume masks) and
+    // clamped to the type's range (a cast would wrap around); NaN becomes 0
+    SECTION("NiftiImage::clampData, as used by every resampler") {
+        const NiftiImage int16({ 1 }, NIFTI_TYPE_INT16), uint8({ 1 }, NIFTI_TYPE_UINT8);
+        REQUIRE(int16.clampData<short>(20.9f) == 21);
+        REQUIRE(int16.clampData<short>(29.1f) == 29);
+        REQUIRE(int16.clampData<short>(-3.6f) == -4);
+        REQUIRE(int16.clampData<short>(40000.f) == 32767);
+        REQUIRE(int16.clampData<short>(-40000.f) == -32768);
+        REQUIRE(int16.clampData<short>(std::numeric_limits<float>::quiet_NaN()) == 0);
+        REQUIRE(uint8.clampData<unsigned char>(0.6f) == 1);   // a mask edge survives
+        REQUIRE(uint8.clampData<unsigned char>(-0.4f) == 0);
+        REQUIRE(uint8.clampData<unsigned char>(255.4f) == 255);
+    }
+    SECTION("arithmetic on an int16 image") {
+        NiftiImage img({ 4 }, NIFTI_TYPE_INT16);
+        auto ptr = img.data();
+        const short values[] = { 1, 2, -2, 1000 };
+        for (int i = 0; i < 4; ++i) ptr[i] = values[i];
+        NiftiImage out(img, NiftiImage::Copy::ImageInfoAndAllocData);
+        reg_tools_divideValueToImage(img, out, 3.0);
+        const short divided[] = { 0, 1, -1, 333 };   // 1/3, 2/3, -2/3, 1000/3 rounded
+        for (int i = 0; i < 4; ++i) {
+            INFO("voxel " << i);
+            REQUIRE(static_cast<int>(out.data()[i]) == divided[i]);
+        }
+        reg_tools_multiplyValueToImage(img, out, 100.0);
+        REQUIRE(static_cast<int>(out.data()[3]) == 32767);   // 100000 clamped, not wrapped
+        REQUIRE(static_cast<int>(out.data()[2]) == -200);
+    }
+}
+
 TEST_CASE("Tools: intensity rescale and threshold", "[unit]") {
     SECTION("rescale maps [min, max] to [newMin, newMax] linearly") {
         // Values 10..20: rescaled = (v - 10) / 10 * (newMax - newMin) + newMin, exact for these
@@ -139,6 +176,37 @@ TEST_CASE("Tools: NaN masking", "[unit]") {
         REQUIRE(mask[2] == -1);   // already background, stays
         REQUIRE(mask[3] == -1);
     }
+    SECTION("NaN and infinities survive a write/read round trip") {
+        // NaN is how inputs mark voxels outside the image (reg_tools -nan, SPM): the measures and the
+        // resampler skip them. Stock niftilib zeroes non-finite values on read, which turns that region
+        // into real 0-intensity tissue; the USE_NII_NAN guard in nifti1_io.c must survive library updates.
+        const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+        const std::vector<float> values{ 1.f, nan, -inf, 4.f, inf, nan };
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+            ("niftyreg_nan_io_" + std::to_string(stamp) + "_" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(dir);
+        for (const int datatype : { NIFTI_TYPE_FLOAT32, NIFTI_TYPE_FLOAT64 }) {
+            for (const std::string ext : { ".nii", ".nii.gz" }) {
+                INFO("datatype " << datatype << ", " << ext);
+                NiftiImage img = MakeValueImage({ 6 }, values);
+                if (datatype == NIFTI_TYPE_FLOAT64) img.changeDatatype(NIFTI_TYPE_FLOAT64);
+                const std::string file = (dir / ("nan" + std::to_string(datatype) + ext)).string();
+                reg_io_WriteImageFile(img, file.c_str());
+                const NiftiImage read = reg_io_ReadImageFile(file.c_str());
+                REQUIRE(read->datatype == datatype);
+                const auto ptr = read.data();
+                for (size_t i = 0; i < values.size(); ++i) {
+                    INFO("voxel " << i);
+                    const double v = ptr[i];
+                    if (std::isnan(values[i])) REQUIRE(std::isnan(v));
+                    else REQUIRE(v == double(values[i]));
+                }
+            }
+        }
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+    }
 }
 
 TEST_CASE("Tools: image statistics", "[unit]") {
@@ -173,6 +241,15 @@ TEST_CASE("Tools: image statistics", "[unit]") {
             }
         }
         REQUIRE(std::abs(reg_tools_getMeanRMS(vecA, vecB) - 5.0) < 1e-6);
+    }
+    SECTION("mean RMS ignores NaN voxels, in the sum and in the count") {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const NiftiImage a = MakeValueImage({ 4 }, { 1.f, nan, 3.f, nan });
+        const NiftiImage b = MakeValueImage({ 4 }, { 4.f, 2.f, nan, 7.f });
+        // only voxel 0 is defined in both: |1 - 4| = 3
+        REQUIRE(reg_tools_getMeanRMS(a, b) == 3.0);
+        const NiftiImage c = MakeValueImage({ 4 }, { nan, 2.f, nan, 5.f });
+        REQUIRE(std::isnan(reg_tools_getMeanRMS(a, c)));   // no voxel defined in both
     }
 }
 

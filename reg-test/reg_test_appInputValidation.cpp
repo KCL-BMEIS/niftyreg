@@ -1,5 +1,6 @@
 #include "reg_test_common.h"
 #include "_reg_ReadWriteImage.h"
+#include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
 #include <cstdlib>
@@ -19,6 +20,13 @@
  *  function and is only observable from outside: the tools are run here as processes on tiny
  *  images in a temporary directory and must end with a failure status - not a signal - after
  *  naming the offending pair. A matched run per tool checks that valid inputs are accepted.
+ *
+ *  The last case checks intensity handling that is only visible at the tool level: reg_average
+ *  averaging real values of scaled inputs, and reg_tools arithmetic on integer and mixed datatypes.
+ *
+ *  reg_resample is also run on the CUDA platform, when the build has it: the tool reads only the
+ *  reference header, so the CUDA content must cope with a reference without data, and the GPU
+ *  resampler is linear only, so other interpolations have to be refused rather than abort.
  */
 
 using Catch::Matchers::ContainsSubstring;
@@ -284,5 +292,141 @@ TEST_CASE("reg_average refuses mixed 2D/3D inputs", "[apps][validation]") {
     SECTION("Matched inputs") {
         RequireCompleted(Run(in.scratch, "reg_average", { out, "-avg_tran", in.ref3d, in.cpp3d, in.flo3d, in.def3d, in.flo3d }), out);
         RequireCompleted(Run(in.scratch, "reg_average", { out, "-avg", in.ref2d, in.flo2d }), out);
+    }
+}
+
+TEST_CASE("reg_resample runs on the CUDA platform", "[apps][validation][cuda]") {
+    if (!Platform::IsCudaEnabled())
+        SKIP("CUDA is not enabled in this build");
+    const Inputs in;
+
+    SECTION("Linear interpolation") {
+        const std::string out3d = in.Out("resampled3d.nii"), out2d = in.Out("resampled2d.nii");
+        RequireCompleted(Run(in.scratch, "reg_resample", { "-ref", in.ref3d, "-flo", in.flo3d, "-trans", in.cpp3d, "-inter", "1", "-platf", "1", "-res", out3d, "-voff" }), out3d);
+        RequireCompleted(Run(in.scratch, "reg_resample", { "-ref", in.ref2d, "-flo", in.flo2d, "-trans", in.def2d, "-inter", "1", "-platf", "1", "-res", out2d, "-voff" }), out2d);
+    }
+    SECTION("Other interpolations") {
+        const std::string out = in.Out("resampled.nii");
+        const std::string diagnosis = "only supports linear interpolation";
+        RequireRejected(Run(in.scratch, "reg_resample", { "-ref", in.ref3d, "-flo", in.flo3d, "-platf", "1", "-res", out, "-voff" }), diagnosis);
+        RequireRejected(Run(in.scratch, "reg_resample", { "-ref", in.ref3d, "-flo", in.flo3d, "-inter", "0", "-platf", "1", "-res", out, "-voff" }), diagnosis);
+        REQUIRE_FALSE(std::filesystem::exists(out));
+    }
+}
+
+namespace {
+
+// A constant image of the given datatype, written with raw stored values and a scaling
+// (NiftiImage::data() would apply the scaling to the values written through it)
+template<class DataType>
+std::string WriteConstant(const ScratchDir& scratch, const std::string& name, const int datatype,
+                          const DataType stored, const float slope = 1, const float inter = 0) {
+    NiftiImage image({ 8, 8, 8 }, datatype);
+    image->sform_code = 1;
+    Mat44Eye(&image->sto_xyz);
+    image->sto_ijk = image->sto_xyz;
+    image->scl_slope = slope;
+    image->scl_inter = inter;
+    DataType *data = static_cast<DataType*>(image->data);
+    for (size_t i = 0; i < image.nVoxels(); ++i) data[i] = stored;
+    const std::string file = scratch.File(name);
+    reg_io_WriteImageFile(image, file.c_str());
+    return file;
+}
+
+// The real value of the first voxel of an image file (NiftiImage::data() applies the scaling)
+double FirstRealValue(const std::string& file) {
+    const NiftiImage image = reg_io_ReadImageFile(file.c_str());
+    return static_cast<double>(image.data()[0]);
+}
+
+} // namespace
+
+TEST_CASE("reg_average and reg_tools work in real intensity units", "[apps][intensity]") {
+    const ScratchDir scratch;
+    const std::string out = scratch.File("out.nii");
+
+    SECTION("reg_average applies each input's slope and intercept") {
+        // stored 100 with slope 0.5 and intercept 3 is 53; averaged with 20 gives 36.5 (and not 60)
+        const std::string scaled = WriteConstant<short>(scratch, "scaled.nii", NIFTI_TYPE_INT16, 100, 0.5f, 3.f);
+        const std::string plain = WriteConstant<float>(scratch, "plain.nii", NIFTI_TYPE_FLOAT32, 20.f);
+        RequireCompleted(Run(scratch, "reg_average", { out, "-avg", scaled, plain }), out);
+        REQUIRE(FirstRealValue(out) == Catch::Approx(36.5));
+    }
+    SECTION("reg_tools computes mixed datatypes in floating point") {
+        // NIfTI codes rank UINT16 (512) above FLOAT32 (16): 7 + 0.5 used to be stored as uint16 7
+        const std::string integer = WriteConstant<unsigned short>(scratch, "u16.nii", NIFTI_TYPE_UINT16, 7);
+        const std::string fraction = WriteConstant<float>(scratch, "half.nii", NIFTI_TYPE_FLOAT32, 0.5f);
+        RequireCompleted(Run(scratch, "reg_tools", { "-in", integer, "-add", fraction, "-out", out }), out);
+        REQUIRE(reg_io_ReadImageFile(out.c_str())->datatype == NIFTI_TYPE_FLOAT32);
+        REQUIRE(FirstRealValue(out) == 7.5);
+    }
+    SECTION("reg_tools rounds integer results and says so") {
+        const std::string integer = WriteConstant<short>(scratch, "i16.nii", NIFTI_TYPE_INT16, 2);
+        const RunResult result = Run(scratch, "reg_tools", { "-in", integer, "-div", "3", "-out", out });
+        RequireCompleted(result, out);
+        REQUIRE(FirstRealValue(out) == 1);   // 2/3 rounded, not truncated to 0
+        REQUIRE_THAT(result.output, ContainsSubstring("rounded to the nearest integer"));
+    }
+}
+
+namespace {
+
+// A stationary velocity of +1 mm along x on a 12^3 grid, stored either as a deformation velocity field
+// (positions) or as a displacement velocity field (displacements)
+std::string WriteVelocity(const ScratchDir& scratch, const std::string& name, const bool asDisplacement) {
+    NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+    setIdentitySform(reference);
+    NiftiImage field = CreateDeformationField(reference);
+    mat44 shift;
+    Mat44Eye(&shift);
+    shift.m[0][3] = 1.f;
+    reg_affine_getDeformationField(&shift, field, false, nullptr);
+    field->intent_p1 = DEF_VEL_FIELD;
+    field->intent_p2 = 6;   // squaring steps
+    if (asDisplacement) reg_getDisplacementFromDeformation(field);
+    const std::string file = scratch.File(name);
+    reg_io_WriteImageFile(field, file.c_str());
+    return file;
+}
+
+// The x displacement at the centre voxel of a deformation or displacement field file
+float CentreDisplacementX(const std::string& file, const bool isDeformation) {
+    const NiftiImage field = reg_io_ReadImageFile(file.c_str());
+    const size_t centre = (static_cast<size_t>(6) * field->ny + 6) * field->nx + 6;
+    const float value = static_cast<const float*>(field->data)[centre];
+    return isDeformation ? value - 6.f : value;
+}
+
+} // namespace
+
+TEST_CASE("reg_transform treats a displacement velocity field like a deformation velocity field", "[apps][transform]") {
+    // Every DISP_VEL_FIELD branch used to convert the wrong image (or in the wrong direction): -def/-disp,
+    // -land and -comp aborted, and -flow silently wrote a wrong field
+    const ScratchDir scratch;
+    NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+    setIdentitySform(reference);
+    const std::string ref = scratch.File("ref.nii");
+    reg_io_WriteImageFile(reference, ref.c_str());
+    for (const bool asDisplacement : { false, true }) {
+        SECTION(asDisplacement ? "DISP_VEL_FIELD" : "DEF_VEL_FIELD") {
+            const std::string velocity = WriteVelocity(scratch, "velocity.nii", asDisplacement);
+            const std::string out = scratch.File("out.nii");
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-disp", velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, false) - 1.f) < 1e-4f);
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-flow", velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, true) - 1.f) < 1e-4f);
+            RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-comp", velocity, velocity, out }), out);
+            REQUIRE(std::abs(CentreDisplacementX(out, true) - 2.f) < 1e-4f);
+            const std::string landmarks = scratch.File("landmarks.txt"), warped = scratch.File("warped.txt");
+            { std::ofstream file(landmarks); file << "5 5 5\n"; }
+            RequireCompleted(Run(scratch, "reg_transform", { "-land", velocity, landmarks, warped }), warped);
+            std::ifstream result(warped);
+            float x = 0, y = 0, z = 0;
+            result >> x >> y >> z;
+            REQUIRE(std::abs(x - 6.f) < 1e-4f);
+            REQUIRE(std::abs(y - 5.f) < 1e-4f);
+            REQUIRE(std::abs(z - 5.f) < 1e-4f);
+        }
     }
 }

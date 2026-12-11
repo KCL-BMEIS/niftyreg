@@ -95,6 +95,13 @@ void reg_intensityRescale(nifti_image *image,
  */
 void reg_tools_removeSCLInfo(nifti_image *img);
 /* *************************************************************** */
+/** @brief Copy the intensity scaling (scl_slope, scl_inter) and display range (cal_min, cal_max)
+ * of one image onto another, e.g. onto a warped image that holds the source's stored values
+ * @param target Image whose header is updated
+ * @param source Image whose intensity scaling is copied
+ */
+void reg_tools_copyIntensityScaling(nifti_image *target, const nifti_image *source);
+/* *************************************************************** */
 /** @brief reg_getRealImageSpacing
  * @param image image
  * @param spacingValues spacingValues
@@ -319,10 +326,11 @@ void reg_tools_binaryImage2int(const nifti_image *img,
                                int *array);
 /* *************************************************************** */
 /** @brief Compute the mean root mean squared error between
- * two vector images
+ * two vector images: the mean over voxels of the Euclidean distance between the vectors
+ * (|a-b| for scalar images). Voxels that are NaN in either image are ignored.
  * @param imgA Input vector image
  * @param imgB Input vector image
- * @return Mean root mean squared error values returned
+ * @return Mean root mean squared error, or NaN if no voxel is defined in both images
  */
 double reg_tools_getMeanRMS(const nifti_image *imgA,
                             const nifti_image *imgB);

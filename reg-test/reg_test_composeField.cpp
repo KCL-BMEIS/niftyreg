@@ -240,3 +240,52 @@ TEST_CASE("Composing two affine deformation fields gives their product", "[unit]
             }
         }
 }
+
+TEST_CASE("Composing fields defined on different grids uses the look-up field's geometry", "[unit]") {
+    /*
+        result(v) = lookUp(toUpdate(v)), where the look-up field has its own grid: positions produced by
+        toUpdate must be converted with the look-up field's world-to-voxel matrix. With two translations,
+        +(3, 0, 0) on a 1 mm grid and +(0, 4, 0) on a 2 mm grid, the result is +(3, 4, 0) exactly wherever
+        the composed position stays inside the look-up grid. The 2D kernel used to take that matrix from
+        the field being updated, which is only right when both fields share a grid.
+    */
+    for (const bool is3D : { false, true }) {
+        SECTION(is3D ? "3D" : "2D") {
+            NiftiImage fine(vector<NiftiImage::dim_t>(is3D ? 3 : 2, 20), NIFTI_TYPE_FLOAT32);
+            setIdentitySform(fine);
+            NiftiImage coarse(vector<NiftiImage::dim_t>(is3D ? 3 : 2, 10), NIFTI_TYPE_FLOAT32);
+            mat44 coarseSform;
+            Mat44Eye(&coarseSform);
+            for (int c = 0; c < 3; ++c) coarseSform.m[c][c] = 2.f;
+            coarse->sform_code = 1;
+            coarse->sto_xyz = coarseSform;
+            coarse->sto_ijk = nifti_mat44_inverse(coarseSform);
+            coarse->pixdim[1] = coarse->dx = coarse->pixdim[2] = coarse->dy = 2.f;
+            if (is3D) coarse->pixdim[3] = coarse->dz = 2.f;
+
+            mat44 shiftX, shiftY;
+            Mat44Eye(&shiftX);
+            Mat44Eye(&shiftY);
+            shiftX.m[0][3] = 3.f;
+            shiftY.m[1][3] = 4.f;
+            NiftiImage toUpdate = CreateDeformationField(fine);
+            NiftiImage lookUp = CreateDeformationField(coarse);
+            reg_affine_getDeformationField(&shiftX, toUpdate, false, nullptr);
+            reg_affine_getDeformationField(&shiftY, lookUp, false, nullptr);
+
+            reg_defField_compose(lookUp, toUpdate, nullptr);
+
+            // Inside the look-up grid (0..18 mm on every axis) after the +3 mm shift along x
+            const size_t volume = toUpdate.nVoxelsPerVolume();
+            const float *x = static_cast<float*>(toUpdate->data), *y = x + volume;
+            for (int k = 0; k < (is3D ? 16 : 1); ++k)
+                for (int j = 0; j < 15; ++j)
+                    for (int i = 0; i < 16; ++i) {
+                        const size_t index = (static_cast<size_t>(k) * 20 + j) * 20 + i;
+                        INFO("voxel (" << i << "," << j << "," << k << ")");
+                        REQUIRE(std::abs(x[index] - (i + 3.f)) < 1e-4f);
+                        REQUIRE(std::abs(y[index] - (j + 4.f)) < 1e-4f);
+                    }
+        }
+    }
+}
