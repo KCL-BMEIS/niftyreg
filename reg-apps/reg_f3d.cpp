@@ -253,11 +253,13 @@ int main(int argc, char **argv) {
     //\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/
     // Check the type of registration object to create
     unique_ptr<reg_f3d<PrecisionType>> reg;
+    bool useVelocityField = false;
     PlatformType platformType(PlatformType::Cpu);
     unsigned gpuIdx = 999;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-vel") == 0 || strcmp(argv[i], "--vel") == 0) {
             reg.reset(new reg_f3d2<PrecisionType>(referenceImage->nt, floatingImage->nt));
+            useVelocityField = true;
         } else if (strcmp(argv[i], "-platf") == 0 || strcmp(argv[i], "--platf") == 0) {
             PlatformType value{ atoi(argv[++i]) };
             if (value < PlatformType::Cpu || value > PlatformType::Cuda) {
@@ -582,9 +584,10 @@ int main(int argc, char **argv) {
                 NR_ERROR("Error when reading the floating mask image: " << argv[i - 1]);
                 return EXIT_FAILURE;
             }
+            // Only the symmetric registration (-vel) warps the reference image into the floating space
+            if (!useVelocityField)
+                NR_WARN("-fmask is only used with -vel: the floating mask is ignored");
             reg->SetFloatingMask(std::move(floatingMaskImage));
-        } else if (strcmp(argv[i], "-ic") == 0 || strcmp(argv[i], "--ic") == 0) {
-            reg->SetInverseConsistencyWeight((PrecisionType)atof(argv[++i]));
         } else if (strcmp(argv[i], "-nox") == 0) {
             reg->NoOptimisationAlongX();
         } else if (strcmp(argv[i], "-noy") == 0) {

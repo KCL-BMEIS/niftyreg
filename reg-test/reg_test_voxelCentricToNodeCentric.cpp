@@ -8,10 +8,10 @@
     grid, checked against closed-form expectations rather than a second copy of the algorithm.
 
     The operation, as production defines it:
-      1. maps each node through T = voxelGrad_ijk * (ext^-1 *) nodeGrad_xyz into voxel coordinates;
+      1. maps each node through T = voxelGrad_ijk * nodeGrad_xyz into voxel coordinates;
       2. tri/bilinearly interpolates the voxel gradient there, skipping out-of-bounds taps without
          renormalising;
-      3. applies the reorientation matrix R TRANSPOSED (R = floating ijk matrix, ext^-1-composed);
+      3. applies the reorientation matrix R TRANSPOSED (R = floating ijk matrix);
       4. scales by weight * prod(ratio), ratio_i = row-norm of nodeGrad sto_xyz / voxelGrad pixdim.
 
     Each ingredient is pinned by a case whose expected value is computable by hand:
@@ -29,8 +29,9 @@
         edge. With a constant field, the expected value is g scaled by the sum of the in-bounds tap
         weights: 1 inside, 1/4 or 1/2 in the partial band (exact in float), 0 outside. This is the
         branch where a 2D kernel bug once lived, and the one a well-covered interior can never reach.
-      - The grid-to-image affine EXTENSION, present and absent: present, both T and R acquire an
-        ext^-1 factor.
+      - A grid with an affine EXTENSION is not aligned with the voxel image, so sampling the convolved
+        image at its nodes does not give their B-spline sums: the operation refuses it. Such grids go
+        through reg_voxelCentricToNodeCentricUnaligned (reg_test_gridAffineExtensionGradient).
       - Both sform_code settings, chosen per case - not via hidden state shared between cases.
 
     The `update` accumulation flag is pinned by a direct production call (Compute always passes
@@ -151,11 +152,10 @@ struct Fixture {
         transGrad->qform_code = 0;
 
         if (withExtension) {
-            // The stored extension is inverted by the operation, so store E and expect E^-1 factors
-            const mat44 extension = Reorientation(is3D);   // reuse: full, invertible
-            const mat44 invExtension = nifti_mat44_inverse(extension);
-            nifti_add_extension(transGrad, reinterpret_cast<const char*>(&invExtension),
-                                sizeof(invExtension), NIFTI_ECODE_IGNORE);
+            // Any invertible affine: the operation refuses a grid that carries one
+            const mat44 extension = Reorientation(is3D);
+            nifti_add_extension(transGrad, reinterpret_cast<const char*>(&extension),
+                                sizeof(extension), NIFTI_ECODE_IGNORE);
         }
 
         // Voxel gradient geometry: identity ijk, so voxel coordinates == world coordinates
@@ -286,15 +286,13 @@ TEST_CASE("Voxel centric to node centric: linear field pins the transformation",
                                  { -0.05, 0.10, 0.25 } };
 
     for (auto&& platformType : PlatformTypes)
-        for (const bool is3D : { false, true })
-            for (const bool withExtension : { false, true }) {
+        for (const bool is3D : { false, true }) {
                 Platform platform(platformType);
-                const std::string name = std::string(is3D ? "3D" : "2D") + " " + platform.GetName() +
-                    (withExtension ? " with extension" : "");
+                const std::string name = std::string(is3D ? "3D" : "2D") + " " + platform.GetName();
                 SECTION(name) {
                     const mat44 nodeToWorld = NodeToWorld(is3D);
                     const mat44 reorientation = Reorientation(is3D);
-                    Fixture f(platform, is3D, nodeToWorld, reorientation, withExtension, true);
+                    Fixture f(platform, is3D, nodeToWorld, reorientation, false, true);
                     f.FillVoxelGradient(base, slope);
 
                     NiftiImage& nodeGrad = f.Run(weight);
@@ -302,19 +300,8 @@ TEST_CASE("Voxel centric to node centric: linear field pins the transformation",
                     const int components = is3D ? 3 : 2;
                     const auto ptr = nodeGrad.data();
 
-                    // With an extension E stored (the operation inverts it, and we stored E^-1, so
-                    // the effective factor is E): T = E * nodeToWorld and R_eff = Mat33(E) * R
-                    mat44 t = nodeToWorld;
-                    mat44 rEff = reorientation;
-                    if (withExtension) {
-                        const mat44 extension = Reorientation(is3D);
-                        t = extension * nodeToWorld;
-                        // mat33 composition as production does it: ext-factor * reorientation
-                        mat44 extForR = extension;
-                        extForR.m[0][3] = extForR.m[1][3] = extForR.m[2][3] = 0;
-                        rEff = extForR * reorientation;
-                        for (int i = 0; i < 3; ++i) rEff.m[i][3] = 0;
-                    }
+                    const mat44& t = nodeToWorld;
+                    const mat44& rEff = reorientation;
                     const double weightEff = EffectiveWeight(nodeToWorld, is3D, weight);
 
                     const int nNodes[3] = { nodeGrad->nx, nodeGrad->ny, is3D ? nodeGrad->nz : 1 };
@@ -428,6 +415,53 @@ TEST_CASE("Voxel centric to node centric: update accumulates exactly", "[unit]")
                 INFO("value " << i);
                 REQUIRE(static_cast<float>(uPtr[i]) == 2.f * static_cast<float>(aPtr[i]));
             }
+        }
+    }
+}
+
+TEST_CASE("Voxel centric to node centric: a grid with an affine extension is refused", "[unit]") {
+    // The convolved voxel image sampled at the nodes of a grid that is not aligned with it is not their
+    // B-spline sums, so the operation refuses such a grid on every platform instead of approximating
+    for (auto&& platformType : PlatformTypes)
+        for (const bool is3D : { false, true }) {
+            Platform platform(platformType);
+            SECTION(std::string(is3D ? "3D" : "2D") + " " + platform.GetName()) {
+                Fixture f(platform, is3D, NodeToWorld(is3D), Reorientation(is3D), true, true);
+                const double base[3] = { 0.4, -0.2, 0.1 };
+                f.FillVoxelGradient(base);
+                REQUIRE_THROWS(f.Run(1.f));
+            }
+        }
+}
+
+TEST_CASE("Voxel centric to node centric: no orientation is the identity", "[unit]") {
+    // The orientation is optional in the library call: without one the gradient is not reoriented
+    for (const bool is3D : { false, true }) {
+        SECTION(is3D ? "3D" : "2D") {
+            std::vector<NiftiImage::dim_t> dims(is3D ? 3 : 2, 8);
+            NiftiImage reference(dims, NIFTI_TYPE_FLOAT32);
+            setIdentitySform(reference);
+            NiftiImage grid = CreateControlPointGrid(reference);
+            NiftiImage voxelGradient = CreateDeformationField(reference);
+            std::mt19937 gen(0);
+            std::uniform_real_distribution<float> distr(-1.f, 1.f);
+            float *voxelPtr = static_cast<float*>(voxelGradient->data);
+            for (size_t i = 0; i < voxelGradient.nVoxels(); ++i)
+                voxelPtr[i] = distr(gen);
+            NiftiImage withIdentity(grid, NiftiImage::Copy::ImageInfoAndAllocData);
+            NiftiImage withNothing(grid, NiftiImage::Copy::ImageInfoAndAllocData);
+            mat44 identity;
+            Mat44Eye(&identity);
+            reg_voxelCentricToNodeCentric(withIdentity, voxelGradient, 0.5f, false, &identity);
+            reg_voxelCentricToNodeCentric(withNothing, voxelGradient, 0.5f, false, nullptr);
+            const float *identityPtr = static_cast<float*>(withIdentity->data);
+            const float *nothingPtr = static_cast<float*>(withNothing->data);
+            bool nonZero = false;
+            for (size_t i = 0; i < withIdentity.nVoxels(); ++i) {
+                REQUIRE(identityPtr[i] == nothingPtr[i]);
+                nonZero |= identityPtr[i] != 0;
+            }
+            REQUIRE(nonZero);
         }
     }
 }

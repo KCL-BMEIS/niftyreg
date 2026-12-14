@@ -263,6 +263,16 @@ void Compute::VoxelCentricToNodeCentric(float weight) {
 /* *************************************************************** */
 void Compute::ConvolveVoxelBasedMeasureGradient(float weight) {
     F3dContent& con = dynamic_cast<F3dContent&>(this->con);
+    // Convolving with the grid's B-spline kernel then sampling at the nodes gives each node its B-spline
+    // sum only when the grid is aligned with the reference image. A grid with an affine extension is not,
+    // so the sums are taken over the voxels directly
+    if (con.GetTransformationGradient()->num_ext > 0) {
+        reg_voxelCentricToNodeCentricUnaligned(con.GetTransformationGradient(),
+                                               con.GetVoxelBasedMeasureGradient(),
+                                               weight,
+                                               Content::GetIJKMatrix(*con.GetFloating()));
+        return;
+    }
     ConvolveImage(con.GetVoxelBasedMeasureGradient());
     // The node-based NMI gradient is extracted from the voxel-based gradient
     VoxelCentricToNodeCentric(weight);

@@ -1596,20 +1596,17 @@ void reg_voxelCentricToNodeCentric(nifti_image *nodeImage,
         voxelPtrZ = &voxelPtrY[voxelNumber];
     }
 
+    // The convolved voxel image is sampled at each node, which is only the B-spline sum of the node when
+    // the grid and the voxel image are aligned
+    if (nodeImage->num_ext > 0)
+        NR_FATAL_ERROR("The grid carries an affine extension: use reg_voxelCentricToNodeCentricUnaligned");
+
     // The transformation between the image and the grid is used
     mat44 transformation;
     // voxel to millimetre in the grid image
     if (nodeImage->sform_code > 0)
         transformation = nodeImage->sto_xyz;
     else transformation = nodeImage->qto_xyz;
-    // Affine transformation between the grid and the reference image
-    if (nodeImage->num_ext > 0) {
-        if (nodeImage->ext_list[0].edata != nullptr) {
-            mat44 temp = *(reinterpret_cast<mat44*>(nodeImage->ext_list[0].edata));
-            temp = nifti_mat44_inverse(temp);
-            transformation = temp * transformation;
-        }
-    }
     // millimetre to voxel in the reference image
     if (voxelImage->sform_code > 0)
         transformation = voxelImage->sto_ijk * transformation;
@@ -1619,16 +1616,9 @@ void reg_voxelCentricToNodeCentric(nifti_image *nodeImage,
     mat33 reorientation;
     // Voxel to millimetre contains the orientation of the image that is used
     // to compute the spatial gradient (floating image)
-    if (voxelToMillimetre != nullptr) {
+    if (voxelToMillimetre != nullptr)
         reorientation = Mat44ToMat33(voxelToMillimetre);
-        if (nodeImage->num_ext > 0) {
-            if (nodeImage->ext_list[0].edata != nullptr) {
-                mat33 temp = Mat44ToMat33(reinterpret_cast<mat44*>(nodeImage->ext_list[0].edata));
-                temp = nifti_mat33_inverse(temp);
-                reorientation = nifti_mat33_mul(temp, reorientation);
-            }
-        }
-    } else Mat33Eye(&reorientation);
+    else Mat33Eye(&reorientation);
     // The information has to be weighted
     float ratio[3] = { nodeImage->dx, nodeImage->dy, nodeImage->dz };
     for (int i = 0; i < (nodeImage->nz > 1 ? 3 : 2); ++i) {
@@ -1736,6 +1726,206 @@ void reg_voxelCentricToNodeCentric(nifti_image *nodeImage,
         break;
     case NIFTI_TYPE_FLOAT64:
         reg_voxelCentricToNodeCentric<double>(nodeImage, voxelImage, weight, update, voxelToMillimetre);
+        break;
+    default:
+        NR_FATAL_ERROR("Data type not supported");
+    }
+}
+/* *************************************************************** */
+mat44 reg_spline_getReferenceVoxelToGridMatrix(const nifti_image *controlPointGridImage,
+                                               const nifti_image *referenceImage) {
+    mat44 transformation = referenceImage->sform_code > 0 ? referenceImage->sto_xyz : referenceImage->qto_xyz;
+    if (controlPointGridImage->num_ext > 0)
+        transformation = reinterpret_cast<mat44&>(*controlPointGridImage->ext_list[0].edata) * transformation;
+    if (controlPointGridImage->sform_code > 0)
+        transformation = controlPointGridImage->sto_ijk * transformation;
+    else transformation = controlPointGridImage->qto_ijk * transformation;
+    return transformation;
+}
+/* *************************************************************** */
+template<class DataType>
+size_t reg_spline_getVoxelsOfNode(const nifti_image *referenceImage,
+                                  const mat44& voxelToGrid,
+                                  const mat44& gridToVoxel,
+                                  const int node[3],
+                                  const bool is3d,
+                                  std::vector<size_t>& voxelIndices,
+                                  std::vector<DataType>& values,
+                                  std::vector<DataType>& firsts) {
+    voxelIndices.clear();
+    values.clear();
+    firsts.clear();
+    const int dim = is3d ? 3 : 2;
+    float low[3] = { 0, 0, 0 }, high[3] = { 0, 0, 0 };
+    for (int corner = 0; corner < (is3d ? 8 : 4); ++corner) {
+        float gridCorner[3] = { (float)(node[0] + ((corner & 1) ? 2 : -2)),
+                                (float)(node[1] + ((corner & 2) ? 2 : -2)),
+                                is3d ? (float)(node[2] + ((corner & 4) ? 2 : -2)) : 0.f };
+        float voxelCorner[3];
+        Mat44Mul(gridToVoxel, gridCorner, voxelCorner);
+        for (int a = 0; a < dim; ++a) {
+            if (corner == 0 || voxelCorner[a] < low[a]) low[a] = voxelCorner[a];
+            if (corner == 0 || voxelCorner[a] > high[a]) high[a] = voxelCorner[a];
+        }
+    }
+    const int imageSize[3] = { referenceImage->nx, referenceImage->ny, is3d ? referenceImage->nz : 1 };
+    int start[3] = { 0, 0, 0 }, end[3] = { 0, 0, 0 };
+    for (int a = 0; a < dim; ++a) {
+        start[a] = std::max(0, Floor<int>(low[a]) - 1);
+        end[a] = std::min(imageSize[a] - 1, Ceil<int>(high[a]) + 1);
+    }
+    for (int pixelZ = start[2]; pixelZ <= end[2]; ++pixelZ) {
+        for (int pixelY = start[1]; pixelY <= end[1]; ++pixelY) {
+            for (int pixelX = start[0]; pixelX <= end[0]; ++pixelX) {
+                float imageCoord[3] = { (float)pixelX, (float)pixelY, (float)pixelZ }, gridCoord[3];
+                Mat44Mul(voxelToGrid, imageCoord, gridCoord);
+                DataType value[3] = { 1, 1, 1 }, first[3] = { 0, 0, 0 };
+                bool inSupport = true;
+                for (int a = 0; a < dim && inSupport; ++a) {
+                    const int pre = Floor<int>(gridCoord[a]);
+                    const int index = node[a] - (pre - 1);
+                    inSupport = index >= 0 && index < 4;
+                    if (inSupport) {
+                        DataType basisValues[4], basisFirsts[4];
+                        const float basis = gridCoord[a] - pre;
+                        get_BSplineBasisValues<DataType>(basis, basisValues, basisFirsts);
+                        value[a] = basisValues[index];
+                        first[a] = basisFirsts[index];
+                    }
+                }
+                if (!inSupport) continue;
+                voxelIndices.push_back(((size_t)pixelZ * imageSize[1] + pixelY) * imageSize[0] + pixelX);
+                values.insert(values.end(), value, value + 3);
+                firsts.insert(firsts.end(), first, first + 3);
+            }
+        }
+    }
+    return voxelIndices.size();
+}
+template size_t reg_spline_getVoxelsOfNode<float>(const nifti_image*, const mat44&, const mat44&, const int[3], const bool,
+                                                  std::vector<size_t>&, std::vector<float>&, std::vector<float>&);
+template size_t reg_spline_getVoxelsOfNode<double>(const nifti_image*, const mat44&, const mat44&, const int[3], const bool,
+                                                   std::vector<size_t>&, std::vector<double>&, std::vector<double>&);
+/* *************************************************************** */
+template<class DataType>
+static void reg_voxelCentricToNodeCentricUnaligned(nifti_image *nodeImage,
+                                                   nifti_image *voxelImage,
+                                                   const float weight,
+                                                   const mat44 *voxelToMillimetre) {
+    const bool is3d = nodeImage->nz > 1;
+    const size_t nodeNumber = NiftiImage::calcVoxelNumber(nodeImage, 3);
+    const size_t voxelNumber = NiftiImage::calcVoxelNumber(voxelImage, 3);
+    DataType *nodePtr[3] = { static_cast<DataType*>(nodeImage->data), nullptr, nullptr };
+    const DataType *voxelPtr[3] = { static_cast<const DataType*>(voxelImage->data), nullptr, nullptr };
+    for (int c = 1; c < (is3d ? 3 : 2); ++c) {
+        nodePtr[c] = nodePtr[0] + c * nodeNumber;
+        voxelPtr[c] = voxelPtr[0] + c * voxelNumber;
+    }
+
+    // The voxel-based gradient is with respect to the voxel coordinates of voxelToMillimetre's image: its
+    // transpose maps it to millimetres, and the transpose of the second extension maps that to the
+    // control points, which are composed with it after the spline
+    mat33 reorientation;
+    if (voxelToMillimetre != nullptr)
+        reorientation = Mat44ToMat33(voxelToMillimetre);
+    else Mat33Eye(&reorientation);
+    if (nodeImage->num_ext > 1)
+        reorientation = nifti_mat33_mul(reorientation, Mat44ToMat33(reinterpret_cast<mat44*>(nodeImage->ext_list[1].edata)));
+
+    // Each voxel adds its gradient, weighted by the B-spline basis values at its grid position, to the 4x4(x4)
+    // control points it depends on. Every thread accumulates into its own copy of the sums, which are then
+    // added in thread order
+    const int dim = is3d ? 3 : 2;
+    const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(nodeImage, voxelImage);
+    const int nodeSize[3] = { nodeImage->nx, nodeImage->ny, is3d ? nodeImage->nz : 1 };
+    const int voxelSize[3] = { voxelImage->nx, voxelImage->ny, is3d ? voxelImage->nz : 1 };
+#ifdef _OPENMP
+    const int threadCount = omp_get_max_threads();
+#else
+    const int threadCount = 1;
+#endif
+    vector<vector<double>> sums(threadCount);
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+#ifdef _OPENMP
+        vector<double>& sum = sums[omp_get_thread_num()];
+#else
+        vector<double>& sum = sums[0];
+#endif
+        sum.assign(dim * nodeNumber, 0.);
+#ifdef _OPENMP
+#pragma omp for
+#endif
+        for (int z = 0; z < voxelSize[2]; ++z) {
+            for (int y = 0; y < voxelSize[1]; ++y) {
+                for (int x = 0; x < voxelSize[0]; ++x) {
+                    const size_t voxelIndex = ((size_t)z * voxelSize[1] + y) * voxelSize[0] + x;
+                    double gradient[3] = { 0, 0, 0 };
+                    bool zero = true;
+                    for (int c = 0; c < dim; ++c) {
+                        gradient[c] = voxelPtr[c][voxelIndex];
+                        zero &= gradient[c] == 0;
+                    }
+                    if (zero) continue;
+                    float imageCoord[3] = { (float)x, (float)y, (float)z }, gridCoord[3];
+                    Mat44Mul(voxelToGrid, imageCoord, gridCoord);
+                    int first[3] = { 0, 0, 0 };
+                    DataType basis[3][4] = { { 1, 0, 0, 0 }, { 1, 0, 0, 0 }, { 1, 0, 0, 0 } };
+                    for (int a = 0; a < dim; ++a) {
+                        const int pre = Floor<int>(gridCoord[a]);
+                        first[a] = pre - 1;
+                        get_BSplineBasisValues<DataType>(static_cast<DataType>(gridCoord[a] - pre), basis[a]);
+                    }
+                    for (int k = 0; k < (is3d ? 4 : 1); ++k) {
+                        const int nodeZ = first[2] + k;
+                        if (nodeZ < 0 || nodeZ >= nodeSize[2]) continue;
+                        for (int j = 0; j < 4; ++j) {
+                            const int nodeY = first[1] + j;
+                            if (nodeY < 0 || nodeY >= nodeSize[1]) continue;
+                            const double weightYZ = (double)basis[2][k] * basis[1][j];
+                            for (int i = 0; i < 4; ++i) {
+                                const int nodeX = first[0] + i;
+                                if (nodeX < 0 || nodeX >= nodeSize[0]) continue;
+                                const double basisValue = weightYZ * basis[0][i];
+                                const size_t node = ((size_t)nodeZ * nodeSize[1] + nodeY) * nodeSize[0] + nodeX;
+                                for (int c = 0; c < dim; ++c)
+                                    sum[c * nodeNumber + node] += basisValue * gradient[c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (size_t node = 0; node < nodeNumber; ++node) {
+        double total[3] = { 0, 0, 0 };
+        for (int t = 0; t < threadCount; ++t)
+            if (!sums[t].empty())
+                for (int c = 0; c < dim; ++c)
+                    total[c] += sums[t][c * nodeNumber + node];
+        for (int c = 0; c < dim; ++c) {
+            double reoriented = 0;
+            for (int r = 0; r < dim; ++r)
+                reoriented += reorientation.m[r][c] * total[r];
+            nodePtr[c][node] = static_cast<DataType>(weight * reoriented);
+        }
+    }
+}
+/* *************************************************************** */
+void reg_voxelCentricToNodeCentricUnaligned(nifti_image *nodeImage,
+                                            nifti_image *voxelImage,
+                                            float weight,
+                                            const mat44 *voxelToMillimetre) {
+    if (nodeImage->datatype != voxelImage->datatype)
+        NR_FATAL_ERROR("Both input images are expected to have the same data type");
+    switch (nodeImage->datatype) {
+    case NIFTI_TYPE_FLOAT32:
+        reg_voxelCentricToNodeCentricUnaligned<float>(nodeImage, voxelImage, weight, voxelToMillimetre);
+        break;
+    case NIFTI_TYPE_FLOAT64:
+        reg_voxelCentricToNodeCentricUnaligned<double>(nodeImage, voxelImage, weight, voxelToMillimetre);
         break;
     default:
         NR_FATAL_ERROR("Data type not supported");

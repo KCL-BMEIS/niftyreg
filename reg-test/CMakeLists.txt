@@ -114,6 +114,7 @@ set(EXEC_LIST reg_test_composeField ${EXEC_LIST})
 set(EXEC_LIST reg_test_imageGradient ${EXEC_LIST})
 set(EXEC_LIST reg_test_inputValidation ${EXEC_LIST})
 set(EXEC_LIST reg_test_interpolation ${EXEC_LIST})
+set(EXEC_LIST reg_test_gridAffineExtensionGradient ${EXEC_LIST})
 set(EXEC_LIST reg_test_jacobianPenalty ${EXEC_LIST})
 set(EXEC_LIST reg_test_lts ${EXEC_LIST})
 set(EXEC_LIST reg_test_maths ${EXEC_LIST})
@@ -167,7 +168,7 @@ foreach(EXEC ${EXEC_LIST})
 endforeach(EXEC)
 # The tools validate their inputs in main(), observable only by running them: the test needs
 # their location (a raw string literal keeps a Windows path intact) and has to be built after them
-set(APP_LIST reg_resample reg_measure reg_transform reg_jacobian reg_tools reg_average)
+set(APP_LIST reg_resample reg_measure reg_transform reg_jacobian reg_tools reg_average reg_f3d)
 target_compile_definitions(reg_test_appInputValidation PRIVATE "NR_APP_DIR=R\"($<TARGET_FILE_DIR:reg_resample>)\"")
 add_dependencies(reg_test_appInputValidation ${APP_LIST})
 #-----------------------------------------------------------------------------

@@ -12,8 +12,10 @@
     grid inv(A)^T, inv(A) and A differ by a scale only, so the grids here also include anisotropic voxels,
     alone and combined with a rotation and an x flip, where they also differ in direction. The CPU vs CUDA
     test (reg_test_regr_jacobianPenalty) cannot tell them apart if both platforms use the same matrix.
-    The last geometry stores its orientation in the qform only, as the library reads the qform when the
-    grid has no sform.
+    One geometry stores its orientation in the qform only, as the library reads the qform when the grid has
+    no sform. The last one gives the grid affine extensions, as reg_f3d -vel builds it from an input
+    affine: the reference voxels are then mapped into the grid through the first extension, so the grid is
+    not aligned with them.
 
     The folding correction moves every control point that influences a negative or zero determinant along
     the steepest increase of the sum of those determinants. Its direction is checked against central finite
@@ -21,12 +23,13 @@
 */
 
 namespace {
-struct Geometry { const char *name; float angle; bool anisotropic, flip, qformOnly; };
+struct Geometry { const char *name; float angle; bool anisotropic, flip, qformOnly, affineExtension; };
 constexpr Geometry Geometries[] = {
-    { "isotropic", 0.f, false, false, false },
-    { "anisotropic", 0.f, true, false, false },
-    { "anisotropic oblique flipped", 0.3f, true, true, false },
-    { "anisotropic oblique flipped qform", 0.3f, true, true, true },
+    { "isotropic", 0.f, false, false, false, false },
+    { "anisotropic", 0.f, true, false, false, false },
+    { "anisotropic oblique flipped", 0.3f, true, true, false, false },
+    { "anisotropic oblique flipped qform", 0.3f, true, true, true, false },
+    { "anisotropic oblique flipped affine extension", 0.3f, true, true, false, true },
 };
 
 NiftiImage MakeReference(const int dim, const Geometry& geometry) {
@@ -49,6 +52,40 @@ NiftiImage MakeReference(const int dim, const Geometry& geometry) {
         reference->dz = reference->pixdim[3] = dim == 3 ? dz : 1.f;
     }
     return reference;
+}
+
+// Double-precision grid with a spacing of 2.5 voxels, so that it is neither unit-spaced nor aligned with
+// the voxels. With an affine extension the grid is the forward grid reg_f3d -vel creates from an
+// input affine (scaling, shear and rotation here): it carries the square root of the affine twice
+NiftiImage MakeGrid(const NiftiImage& reference, const Geometry& geometry) {
+    NiftiImage grid;
+    if (geometry.affineExtension) {
+        mat44 affine;
+        Mat44Eye(&affine);
+        affine.m[0][0] = 1.06f; affine.m[0][1] = 0.08f; affine.m[0][3] = 2.f;
+        affine.m[1][0] = -0.05f; affine.m[1][1] = 0.95f; affine.m[1][3] = -1.5f;
+        if (reference->nz > 1) {
+            affine.m[0][2] = -0.04f; affine.m[1][2] = 0.06f;
+            affine.m[2][0] = 0.03f; affine.m[2][1] = -0.02f; affine.m[2][2] = 1.03f; affine.m[2][3] = 0.7f;
+        }
+        const float spacing[3] = { 2.5f * reference->dx, 2.5f * reference->dy, 2.5f * reference->dz };
+        NiftiImage backward;
+        reg_createSymmetricControlPointGrids<float>(grid, backward, reference, reference, &affine, spacing);
+    } else {
+        grid = CreateControlPointGrid(reference, 2.5f);
+    }
+    grid.changeDatatype(NIFTI_TYPE_FLOAT64);
+    if (geometry.affineExtension)
+        REQUIRE(grid->num_ext == 2);
+    return grid;
+}
+
+// Reference voxel indices to grid voxel indices, from the headers and the grid's first extension
+mat44 ReferenceVoxelToGrid(const NiftiImage& reference, const NiftiImage& grid) {
+    mat44 m = reference->sform_code > 0 ? reference->sto_xyz : reference->qto_xyz;
+    if (grid->num_ext > 0)
+        m = *reinterpret_cast<const mat44*>(grid->ext_list[0].edata) * m;
+    return (grid->sform_code > 0 ? grid->sto_ijk : grid->qto_ijk) * m;
 }
 } // namespace
 
@@ -75,10 +112,8 @@ public:
             for (const Geometry& geometry : Geometries) {
                 NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
-                // Double-precision grid so the finite differences resolve well below the gradient; spacing
-                // 2.5 voxels so the grid is neither unit-spaced nor aligned with the voxels
-                NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
-                controlPointGrid.changeDatatype(NIFTI_TYPE_FLOAT64);
+                // Double-precision grid so the finite differences resolve well below the gradient
+                NiftiImage controlPointGrid = MakeGrid(reference, geometry);
                 auto cpgInit = controlPointGrid.data();
                 for (size_t j = 0; j < controlPointGrid.nVoxels(); j++)
                     cpgInit[j] = static_cast<double>(cpgInit[j]) + distr(gen);
@@ -153,9 +188,9 @@ TEST_CASE_METHOD(JacobianPenaltyGradientFiniteDiffTest, "Jacobian Penalty Gradie
 
 class FoldingCorrectionDirectionTest {
 protected:
-    // name, number of moved nodes, smallest cosine, largest |step - 0.2 mm|, whether the node with the largest
-    // finite-difference gradient moved
-    using TestCase = std::tuple<std::string, size_t, double, double, bool>;
+    // name, number of moved nodes, smallest cosine where the gradient is measurable, largest |step - 0.2 mm|,
+    // number of control points with a measurable gradient that did not move
+    using TestCase = std::tuple<std::string, size_t, double, double, size_t>;
     inline static vector<TestCase> testCases;
 
     // Determinant of the spline derivatives with respect to the grid voxel indices at the grid position u,
@@ -211,8 +246,7 @@ public:
             for (const Geometry& geometry : Geometries) {
                 NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
-                NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
-                controlPointGrid.changeDatatype(NIFTI_TYPE_FLOAT64);
+                NiftiImage controlPointGrid = MakeGrid(reference, geometry);
                 const int n[3] = { controlPointGrid->nx, controlPointGrid->ny, controlPointGrid->nz };
                 const size_t nodeNumber = static_cast<size_t>(n[0]) * static_cast<size_t>(n[1]) * static_cast<size_t>(n[2]);
                 // One control point is pushed past its neighbour along x, which folds the transformation around it
@@ -227,6 +261,7 @@ public:
                 const mat44& gridSform = controlPointGrid->sform_code > 0 ? controlPointGrid->sto_xyz : controlPointGrid->qto_xyz;
                 const double detA = dim == 2 ? gridSform.m[0][0] * gridSform.m[1][1] - gridSform.m[0][1] * gridSform.m[1][0] :
                                                nifti_mat33_determ(Mat44ToMat33(&gridSform));
+                const mat44 voxelToGrid = ReferenceVoxelToGrid(reference, controlPointGrid);
                 const double gridVoxelSpacing[3] = { controlPointGrid->dx / reference->dx, controlPointGrid->dy / reference->dy,
                                                      controlPointGrid->dz / reference->dz };
 
@@ -244,9 +279,22 @@ public:
                     } else {
                         for (int z = 0; z < reference->nz; z++)
                             for (int y = 0; y < reference->ny; y++)
-                                for (int x = 0; x < reference->nx; x++)
-                                    positions.push_back({ x / gridVoxelSpacing[0] + 1, y / gridVoxelSpacing[1] + 1,
-                                                          dim == 3 ? z / gridVoxelSpacing[2] + 1 : 0. });
+                                for (int x = 0; x < reference->nx; x++) {
+                                    // Placed as the library places them, voxels on a grid line included: by the
+                                    // spacing on an aligned grid, by the single-precision header product otherwise
+                                    std::array<double, 3> u{};
+                                    if (controlPointGrid->num_ext > 0) {
+                                        float voxel[3] = { float(x), float(y), float(z) }, grid[3];
+                                        Mat44Mul(voxelToGrid, voxel, grid);
+                                        for (int a = 0; a < dim; a++)
+                                            u[static_cast<size_t>(a)] = grid[a];
+                                    } else {
+                                        const int voxel[3] = { x, y, z };
+                                        for (int a = 0; a < dim; a++)
+                                            u[static_cast<size_t>(a)] = voxel[a] / gridVoxelSpacing[a] + 1;
+                                    }
+                                    positions.push_back(u);
+                                }
                     }
                     // Sum of the negative or zero determinants among the positions the node influences
                     auto foldedSum = [&](const double *grid, const int node[3]) {
@@ -294,24 +342,34 @@ public:
                     REQUIRE(std::isnan(value));
                     const double *corrected = static_cast<double*>(content->GetControlPointGrid()->data);
 
-                    size_t moved = 0, largestNode = 0;
-                    double minCosine = 1, maxStepError = 0, largest = 0;
-                    vector<bool> isMoved(nodeNumber);
+                    // Every step is 0.2 mm whatever the size of the gradient, so a control point that only reaches
+                    // a folded voxel at the edge of its support, with a weight close to zero, moves as far as any
+                    // other. Its gradient is then below what the finite differences resolve, so the direction is
+                    // checked where the gradient is measurable, and every such control point has to move
+                    vector<double> step2(nodeNumber), grad2(nodeNumber), dot(nodeNumber);
+                    double largest = 0;
                     for (size_t i = 0; i < nodeNumber; i++) {
-                        double step2 = 0, grad2 = 0, dot = 0;
                         for (int c = 0; c < dim; c++) {
                             const double step = corrected[i + static_cast<size_t>(c) * nodeNumber] - cpg[i + static_cast<size_t>(c) * nodeNumber];
                             const double grad = numerical[i + static_cast<size_t>(c) * nodeNumber];
-                            step2 += step * step; grad2 += grad * grad; dot += step * grad;
+                            step2[i] += step * step; grad2[i] += grad * grad; dot[i] += step * grad;
                         }
-                        if (grad2 > largest) { largest = grad2; largestNode = i; }
-                        if (!(step2 > 0)) continue;
-                        isMoved[i] = true;
-                        moved++;
-                        minCosine = std::min(minCosine, grad2 > 0 ? dot / std::sqrt(step2 * grad2) : -1.);
-                        maxStepError = std::max(maxStepError, std::abs(std::sqrt(step2) - 0.2));
+                        largest = std::max(largest, grad2[i]);
                     }
-                    testCases.push_back({ testName, moved, minCosine, maxStepError, isMoved[largestNode] });
+                    const double measurable = 1e-12 * largest;   // squared: 1e-6 of the largest gradient
+                    size_t moved = 0, missed = 0;
+                    double minCosine = 1, maxStepError = 0;
+                    for (size_t i = 0; i < nodeNumber; i++) {
+                        const bool hasMoved = step2[i] > 0;
+                        if (grad2[i] > measurable) {
+                            if (!hasMoved) missed++;
+                            else minCosine = std::min(minCosine, dot[i] / std::sqrt(step2[i] * grad2[i]));
+                        }
+                        if (!hasMoved) continue;
+                        moved++;
+                        maxStepError = std::max(maxStepError, std::abs(std::sqrt(step2[i]) - 0.2));
+                    }
+                    testCases.push_back({ testName, moved, minCosine, maxStepError, missed });
                 }
             }
         }
@@ -320,14 +378,14 @@ public:
 
 TEST_CASE_METHOD(FoldingCorrectionDirectionTest, "Folding Correction Direction Finite Difference", "[unit]") {
     for (auto&& testCase : testCases) {
-        auto&& [testName, moved, minCosine, maxStepError, largestMoved] = testCase;
+        auto&& [testName, moved, minCosine, maxStepError, missed] = testCase;
 
         SECTION(testName) {
             NR_COUT << "  " << testName << ": moved nodes = " << moved << ", min cos = " << std::fixed
                     << std::setprecision(7) << minCosine << ", max |step - 0.2 mm| = " << std::scientific
-                    << maxStepError << std::endl;
+                    << maxStepError << ", missed = " << missed << std::endl;
             REQUIRE(moved > 0);
-            REQUIRE(largestMoved);
+            REQUIRE(missed == 0);
             REQUIRE(minCosine > 0.9999);
             REQUIRE(maxStepError < 1e-6);
         }

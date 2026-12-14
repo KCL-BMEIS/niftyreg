@@ -14,6 +14,7 @@
 #include "CudaLocalTransformationKernels.cu"
 #include "CudaGlobalTransformation.hpp"
 #include "_reg_splineBasis.h"
+#include "_reg_localTrans_jac.h"
 
 /* *************************************************************** */
 namespace NiftyReg::Cuda {
@@ -334,6 +335,14 @@ static mat33 JacobianGradientReorientation(const nifti_image *controlPointImage)
     return Mat33Trans(JacobianReorientation(controlPointImage));
 }
 /* *************************************************************** */
+// The exact-mode kernels locate the reference voxels in the grid from their indices and the grid spacing,
+// which assumes that the two are aligned. A grid with an affine extension (from velocity
+// registrations initialised with an affine) is not, and its voxels are located through
+// reg_spline_getReferenceVoxelToGridMatrix, as on the CPU (reg_cubic_spline_jacobian*)
+static bool JacobianGridIsAligned(const nifti_image *controlPointImage) {
+    return controlPointImage->num_ext == 0;
+}
+/* *************************************************************** */
 void ComputeApproxJacobianValues(const nifti_image *controlPointImage,
                                  const float4 *controlPointImageCuda,
                                  float *jacobianMatricesCuda,
@@ -383,6 +392,9 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
     auto controlPointTexture = Cuda::CreateTextureObject(controlPointImageCuda, controlPointNumber, cudaChannelFormatKindFloat, 4);
 
     const mat33 reorientation = JacobianReorientation(controlPointImage);
+    // A grid with an affine extension is not aligned with the reference image, as on the CPU
+    const bool aligned = JacobianGridIsAligned(controlPointImage);
+    const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(controlPointImage, referenceImage);
 
     // The Jacobian matrix is computed for every voxel
     if (controlPointImage->nz > 1) {
@@ -392,18 +404,28 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
         const dim3 blockDims(blocks, 1, 1);
         // 8 floats of shared memory are allocated per thread
         const unsigned sharedMemSize = blocks * 8 * sizeof(float);
-        GetJacobianValues3d<<<gridDims, blockDims, sharedMemSize>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
-                                                                    controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
-                                                                    (unsigned)voxelNumber, reorientation);
+        if (aligned)
+            GetJacobianValues3d<true><<<gridDims, blockDims, sharedMemSize>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
+                                                                              controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
+                                                                              (unsigned)voxelNumber, reorientation, voxelToGrid);
+        else
+            GetJacobianValues3d<false><<<gridDims, blockDims, sharedMemSize>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
+                                                                               controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
+                                                                               (unsigned)voxelNumber, reorientation, voxelToGrid);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     } else {
         const unsigned blocks = blockSize->GetJacobianValues2d;
         const unsigned grids = Ceil<unsigned>(sqrtf((float)voxelNumber / (float)blocks));
         const dim3 gridDims(grids, grids, 1);
         const dim3 blockDims(blocks, 1, 1);
-        GetJacobianValues2d<<<gridDims, blockDims>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
-                                                     controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
-                                                     (unsigned)voxelNumber, reorientation);
+        if (aligned)
+            GetJacobianValues2d<true><<<gridDims, blockDims>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
+                                                               controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
+                                                               (unsigned)voxelNumber, reorientation, voxelToGrid);
+        else
+            GetJacobianValues2d<false><<<gridDims, blockDims>>>(jacobianMatricesCuda, jacobianDetCuda, *controlPointTexture,
+                                                                controlPointImageDims, controlPointVoxelSpacing, referenceImageDims,
+                                                                (unsigned)voxelNumber, reorientation, voxelToGrid);
         NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
     }
 }
@@ -509,7 +531,26 @@ void GetJacobianPenaltyTermGradient(const nifti_image *referenceImage,
         const float3 controlPointVoxelSpacing = make_float3(controlPointImage->dx / referenceImage->dx,
                                                             controlPointImage->dy / referenceImage->dy,
                                                             controlPointImage->dz / referenceImage->dz);
-        if (controlPointImage->nz > 1) {
+        if (!JacobianGridIsAligned(controlPointImage)) {
+            const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(controlPointImage, referenceImage);
+            const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+            const bool is3d = controlPointImage->nz > 1;
+            const unsigned blocks = is3d ? blockSize->ComputeJacGradient3d : blockSize->ComputeJacGradient2d;
+            const unsigned grids = Ceil<unsigned>(sqrtf((float)controlPointNumber / (float)blocks));
+            const dim3 gridDims(grids, grids, 1);
+            const dim3 blockDims(blocks, 1, 1);
+            if (is3d)
+                ComputeJacGradientUnaligned<true><<<gridDims, blockDims>>>(transGradientCuda, *jacobianDeterminantTexture,
+                                                                           *jacobianMatricesTexture, controlPointImageDims,
+                                                                           (unsigned)controlPointNumber, referenceImageDims,
+                                                                           voxelToGrid, gridToVoxel, reorientation, weight);
+            else
+                ComputeJacGradientUnaligned<false><<<gridDims, blockDims>>>(transGradientCuda, *jacobianDeterminantTexture,
+                                                                            *jacobianMatricesTexture, controlPointImageDims,
+                                                                            (unsigned)controlPointNumber, referenceImageDims,
+                                                                            voxelToGrid, gridToVoxel, reorientation, weight);
+            NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
+        } else if (controlPointImage->nz > 1) {
             const unsigned blocks = blockSize->ComputeJacGradient3d;
             const unsigned grids = Ceil<unsigned>(sqrtf((float)controlPointNumber / (float)blocks));
             const dim3 gridDims(grids, grids, 1);
@@ -590,7 +631,20 @@ double CorrectFolding(const nifti_image *referenceImage,
         const unsigned grids = Ceil<unsigned>(sqrtf((float)controlPointNumber / (float)blocks));
         const dim3 gridDims(grids, grids, 1);
         const dim3 blockDims(blocks, 1, 1);
-        if (is3d)
+        if (!JacobianGridIsAligned(controlPointImage)) {
+            const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(controlPointImage, referenceImage);
+            const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+            if (is3d)
+                CorrectFoldingUnaligned<true><<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                                       *jacobianMatricesTexture, controlPointImageDims,
+                                                                       (unsigned)controlPointNumber, referenceImageDims,
+                                                                       voxelToGrid, gridToVoxel, reorientation);
+            else
+                CorrectFoldingUnaligned<false><<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
+                                                                        *jacobianMatricesTexture, controlPointImageDims,
+                                                                        (unsigned)controlPointNumber, referenceImageDims,
+                                                                        voxelToGrid, gridToVoxel, reorientation);
+        } else if (is3d)
             CorrectFolding3d<<<gridDims, blockDims>>>(controlPointImageCuda, *jacobianDeterminantTexture,
                                                       *jacobianMatricesTexture, controlPointImageDims,
                                                       controlPointVoxelSpacing, (unsigned)controlPointNumber,
@@ -1101,5 +1155,39 @@ void ApproxLinearEnergyGradient(const nifti_image *controlPointGrid,
 template void ApproxLinearEnergyGradient<false>(const nifti_image*, const float4*, float4*, const float);
 template void ApproxLinearEnergyGradient<true>(const nifti_image*, const float4*, float4*, const float);
 /* *************************************************************** */
+/* *************************************************************** */
+template<bool is3d>
+void VoxelCentricToNodeCentricUnaligned(const nifti_image *nodeImage,
+                                        const nifti_image *voxelImage,
+                                        float4 *nodeImageCuda,
+                                        const float4 *voxelImageCuda,
+                                        const float weight,
+                                        const mat44 *voxelToMillimetre) {
+    // Same matrices as on the CPU (reg_voxelCentricToNodeCentricUnaligned): the voxel-based gradient is with
+    // respect to the voxel coordinates of voxelToMillimetre's image, and the control points are composed with
+    // the grid's second extension after the spline
+    mat33 reorientation;
+    if (voxelToMillimetre)
+        reorientation = Mat44ToMat33(voxelToMillimetre);
+    else Mat33Eye(&reorientation);
+    if (nodeImage->num_ext > 1)
+        reorientation = nifti_mat33_mul(reorientation, Mat44ToMat33(reinterpret_cast<mat44*>(nodeImage->ext_list[1].edata)));
+    const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(nodeImage, voxelImage);
+    const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+
+    const size_t nodeNumber = NiftiImage::calcVoxelNumber(nodeImage, 3);
+    const int3 nodeImageDims = make_int3(nodeImage->nx, nodeImage->ny, nodeImage->nz);
+    const int3 voxelImageDims = make_int3(voxelImage->nx, voxelImage->ny, voxelImage->nz);
+    // One block per control point
+    const unsigned gridX = std::min<unsigned>((unsigned)nodeNumber, 65535u);
+    const dim3 gridDims(gridX, Ceil<unsigned>((float)nodeNumber / (float)gridX), 1);
+    const dim3 blockDims(VoxelCentricToNodeCentricUnalignedThreads, 1, 1);
+    VoxelCentricToNodeCentricUnalignedKernel<is3d><<<gridDims, blockDims>>>(nodeImageCuda, voxelImageCuda, nodeImageDims,
+                                                                             (unsigned)nodeNumber, voxelImageDims,
+                                                                             voxelToGrid, gridToVoxel, reorientation, weight);
+    NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
+}
+template void VoxelCentricToNodeCentricUnaligned<false>(const nifti_image*, const nifti_image*, float4*, const float4*, const float, const mat44*);
+template void VoxelCentricToNodeCentricUnaligned<true>(const nifti_image*, const nifti_image*, float4*, const float4*, const float, const mat44*);
 } // namespace NiftyReg::Cuda
 /* *************************************************************** */

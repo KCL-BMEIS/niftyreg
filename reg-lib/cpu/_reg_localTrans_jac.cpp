@@ -14,6 +14,7 @@
 #include <type_traits>
 
 
+
 /* *************************************************************** */
 /* *************************************************************** */
 template <class DataType>
@@ -136,18 +137,7 @@ void reg_linear_spline_jacobian3D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarily aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3];
          for(z=0; z<referenceImage->nz; z++)
@@ -352,18 +342,7 @@ void reg_cubic_spline_jacobian2D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarly aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3], basis;
          imageCoord[2]=0;
@@ -763,18 +742,7 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarly aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3], basis;
          for(z=0; z<referenceImage->nz; z++)
@@ -1419,8 +1387,40 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
          useHeaderInformation=true;
       if(useHeaderInformation)
       {
-         // The header information is considered
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int y=0; y<splineControlPoint->ny; y++)
+         {
+            for(int x=0; x<splineControlPoint->nx; x++)
+            {
+               const int node[3] = { x, y, 0 };
+               DataType jacobianConstraint[2] = { 0, 0 };
+               std::vector<size_t> voxels;
+               std::vector<DataType> values, firsts;
+               const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, false, voxels, values, firsts);
+               for(size_t k=0; k<voxelCount; ++k)
+               {
+                  const size_t voxelIndex = voxels[k];
+                  const DataType *value = &values[3*k];
+                  const DataType *first = &firsts[3*k];
+                  const double detJac = jacobianDeterminant[voxelIndex];
+                  if(detJac>0)
+                     addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 2.0*log(detJac)/detJac,
+                                                         first[0]*value[1], value[0]*first[1], jacobianConstraint);
+               }
+               const size_t index = (size_t)y*splineControlPoint->nx+x;
+               gradientImagePtrX[index] += ratio[0] *
+                     ( reorientation.m[0][0]*jacobianConstraint[0]
+                     + reorientation.m[0][1]*jacobianConstraint[1]);
+               gradientImagePtrY[index] += ratio[1] *
+                     ( reorientation.m[1][0]*jacobianConstraint[0]
+                     + reorientation.m[1][1]*jacobianConstraint[1]);
+            }
+         }
       } // end if use header information
       else
       {
@@ -1666,8 +1666,50 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
          useHeaderInformation=true;
       if(useHeaderInformation)
       {
-         // The header information is considered
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int z=0; z<splineControlPoint->nz; z++)
+         {
+            for(int y=0; y<splineControlPoint->ny; y++)
+            {
+               for(int x=0; x<splineControlPoint->nx; x++)
+               {
+                  const int node[3] = { x, y, z };
+                  DataType jacobianConstraint[3] = { 0, 0, 0 };
+                  std::vector<size_t> voxels;
+                  std::vector<DataType> values, firsts;
+                  const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, true, voxels, values, firsts);
+                  for(size_t k=0; k<voxelCount; ++k)
+                  {
+                     const size_t voxelIndex = voxels[k];
+                     const DataType *value = &values[3*k];
+                     const DataType *first = &firsts[3*k];
+                     const double detJac = jacobianDeterminant[voxelIndex];
+                     if(detJac>0)
+                        addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 2.0*log(detJac)/detJac,
+                                                            first[0]*value[1]*value[2], value[0]*first[1]*value[2],
+                                                            value[0]*value[1]*first[2], jacobianConstraint);
+                  }
+                  const size_t index = ((size_t)z*splineControlPoint->ny+y)*splineControlPoint->nx+x;
+                  gradientImagePtrX[index] += ratio[0] *
+                        ( reorientation.m[0][0]*jacobianConstraint[0]
+                        + reorientation.m[0][1]*jacobianConstraint[1]
+                        + reorientation.m[0][2]*jacobianConstraint[2]);
+                  gradientImagePtrY[index] += ratio[1] *
+                        ( reorientation.m[1][0]*jacobianConstraint[0]
+                        + reorientation.m[1][1]*jacobianConstraint[1]
+                        + reorientation.m[1][2]*jacobianConstraint[2]);
+                  gradientImagePtrZ[index] += ratio[2] *
+                        ( reorientation.m[2][0]*jacobianConstraint[0]
+                        + reorientation.m[2][1]*jacobianConstraint[1]
+                        + reorientation.m[2][2]*jacobianConstraint[2]);
+               }
+            }
+         }
       } // end if use header information
       else
       {
@@ -1997,8 +2039,48 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
 
       if(useHeaderInformation)
       {
-         // The grid and reference image are not aligned
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int y=0; y<splineControlPoint->ny; y++)
+         {
+            for(int x=0; x<splineControlPoint->nx; x++)
+            {
+               const int node[3] = { x, y, 0 };
+               DataType correction[2] = { 0, 0 };
+               bool touchesFold = false;
+               std::vector<size_t> voxels;
+               std::vector<DataType> values, firsts;
+               const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, false, voxels, values, firsts);
+               for(size_t k=0; k<voxelCount; ++k)
+               {
+                  const size_t voxelIndex = voxels[k];
+                  const DataType *value = &values[3*k];
+                  const DataType *first = &firsts[3*k];
+                  if(jacobianDeterminant[voxelIndex]<=0)
+                  {
+                     touchesFold = true;
+                     addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 1.0,
+                                                         first[0]*value[1], value[0]*first[1], correction);
+                  }
+               }
+               if(!touchesFold) continue;
+               const DataType step[2] = {
+                  reorientation.m[0][0]*correction[0] + reorientation.m[0][1]*correction[1],
+                  reorientation.m[1][0]*correction[0] + reorientation.m[1][1]*correction[1]
+               };
+               const DataType stepNorm = (DataType)(5.0 * sqrt(step[0]*step[0] + step[1]*step[1]));
+               if(stepNorm>0)
+               {
+                  const size_t index = (size_t)y*splineControlPoint->nx+x;
+                  controlPointPtrX[index] += step[0]/stepNorm;
+                  controlPointPtrY[index] += step[1]/stepNorm;
+               }
+            }
+         }
       }
       else
       {
@@ -2265,8 +2347,54 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
 
       if(useHeaderInformation)
       {
-         // The grid and reference image are not aligned
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int z=0; z<splineControlPoint->nz; z++)
+         {
+            for(int y=0; y<splineControlPoint->ny; y++)
+            {
+               for(int x=0; x<splineControlPoint->nx; x++)
+               {
+                  const int node[3] = { x, y, z };
+                  DataType correction[3] = { 0, 0, 0 };
+                  bool touchesFold = false;
+                  std::vector<size_t> voxels;
+                  std::vector<DataType> values, firsts;
+                  const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, true, voxels, values, firsts);
+                  for(size_t k=0; k<voxelCount; ++k)
+                  {
+                     const size_t voxelIndex = voxels[k];
+                     const DataType *value = &values[3*k];
+                     const DataType *first = &firsts[3*k];
+                     if(jacobianDeterminant[voxelIndex]<=0)
+                     {
+                        touchesFold = true;
+                        addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 1.0,
+                                                            first[0]*value[1]*value[2], value[0]*first[1]*value[2],
+                                                            value[0]*value[1]*first[2], correction);
+                     }
+                  }
+                  if(!touchesFold) continue;
+                  const DataType step[3] = {
+                     reorientation.m[0][0]*correction[0] + reorientation.m[0][1]*correction[1] + reorientation.m[0][2]*correction[2],
+                     reorientation.m[1][0]*correction[0] + reorientation.m[1][1]*correction[1] + reorientation.m[1][2]*correction[2],
+                     reorientation.m[2][0]*correction[0] + reorientation.m[2][1]*correction[1] + reorientation.m[2][2]*correction[2]
+                  };
+                  const DataType stepNorm = (DataType)(5.0 * sqrt(step[0]*step[0] + step[1]*step[1] + step[2]*step[2]));
+                  if(stepNorm>0)
+                  {
+                     const size_t index = ((size_t)z*splineControlPoint->ny+y)*splineControlPoint->nx+x;
+                     controlPointPtrX[index] += step[0]/stepNorm;
+                     controlPointPtrY[index] += step[1]/stepNorm;
+                     controlPointPtrZ[index] += step[2]/stepNorm;
+                  }
+               }
+            }
+         }
       }
       else
       {
@@ -3001,6 +3129,11 @@ int reg_spline_GetJacobianMatFromVelocityGrid(mat33* jacobianMatrices,
    flowFieldImage->nu=flowFieldImage->dim[5]=referenceImage->nz>1?3:2;
    flowFieldImage->nvox = NiftiImage::calcVoxelNumber(flowFieldImage, flowFieldImage->ndim);
    flowFieldImage->data=malloc(flowFieldImage->nvox*flowFieldImage->nbyper);
+   // The grid's extensions hold the affine split around the exponentiation: the first is removed from
+   // the flow field before the squaring steps and the second composed after them. The header copy
+   // above has none, so without them the affine would be exponentiated with the velocity
+   if(velocityGridImage->num_ext>0)
+      nifti_copy_extensions(flowFieldImage, velocityGridImage);
 
    // The velocity grid image is first converted into a flow field
    reg_spline_getFlowFieldFromVelocityGrid(velocityGridImage,
@@ -3055,6 +3188,11 @@ int reg_spline_GetJacobianDetFromVelocityGrid(nifti_image* jacobianDetImage,
    flowFieldImage->nu=flowFieldImage->dim[5]=jacobianDetImage->nz>1?3:2;
    flowFieldImage->nvox = NiftiImage::calcVoxelNumber(flowFieldImage, flowFieldImage->ndim);
    flowFieldImage->data=malloc(flowFieldImage->nvox*flowFieldImage->nbyper);
+   // The grid's extensions hold the affine split around the exponentiation: the first is removed from
+   // the flow field before the squaring steps and the second composed after them. The header copy
+   // above has none, so without them the affine would be exponentiated with the velocity
+   if(velocityGridImage->num_ext>0)
+      nifti_copy_extensions(flowFieldImage, velocityGridImage);
 
    // The velocity grid image is first converted into a flow field
    reg_spline_getFlowFieldFromVelocityGrid(velocityGridImage,

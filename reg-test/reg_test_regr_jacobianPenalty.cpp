@@ -9,7 +9,9 @@
  *  matrices from the header itself, and a grid with unit spacing and an identity orientation makes
  *  A, inv(A) and inv(A)^T all equal, which would hide a mix-up. Every case here therefore uses a grid
  *  spacing other than 1 mm, and the oblique cases add a flipped, rotated, anisotropic orientation,
- *  stored once in the sform and once in the qform only.
+ *  stored once in the sform and once in the qform only. The last case gives the grid the affine
+ *  extensions reg_f3d -vel sets from an input affine, so that the reference voxels are mapped into
+ *  the grid through the first one and the exact mode cannot assume the two are aligned.
  *
  *  Both platforms sharing the same wrong convention would still pass here: reg_test_jacobianPenalty
  *  checks the CPU gradient and the CPU folding-correction direction against finite differences.
@@ -40,17 +42,43 @@ protected:
 
     // The oblique orientation is stored either in the sform or, with sform_code 0, in the qform only,
     // which both platforms read when the grid has no sform
-    enum class Geometry { Axial, Oblique, ObliqueQform };
-    static constexpr Geometry Geometries[] = { Geometry::Axial, Geometry::Oblique, Geometry::ObliqueQform };
+    enum class Geometry { Axial, Oblique, ObliqueQform, ObliqueAffineExtension };
+    static constexpr Geometry Geometries[] = { Geometry::Axial, Geometry::Oblique, Geometry::ObliqueQform,
+                                               Geometry::ObliqueAffineExtension };
     static const char* GeometryName(Geometry geometry) {
-        return geometry == Geometry::Axial ? "axial" : geometry == Geometry::Oblique ? "oblique" : "oblique qform";
+        switch (geometry) {
+        case Geometry::Axial: return "axial";
+        case Geometry::Oblique: return "oblique";
+        case Geometry::ObliqueQform: return "oblique qform";
+        default: return "oblique affine extension";
+        }
+    }
+
+    // Grid spacing 2.5 voxels, so that A, inv(A) and inv(A)^T all differ. With an affine extension the
+    // grid is the forward grid reg_f3d -vel creates from an input affine (scaling, shear, rotation)
+    static NiftiImage MakeGrid(const NiftiImage& reference, Geometry geometry) {
+        if (geometry != Geometry::ObliqueAffineExtension)
+            return CreateControlPointGrid(reference, 2.5f);
+        mat44 affine;
+        Mat44Eye(&affine);
+        affine.m[0][0] = 1.06f; affine.m[0][1] = 0.08f; affine.m[0][3] = 2.f;
+        affine.m[1][0] = -0.05f; affine.m[1][1] = 0.95f; affine.m[1][3] = -1.5f;
+        if (reference->nz > 1) {
+            affine.m[0][2] = -0.04f; affine.m[1][2] = 0.06f;
+            affine.m[2][0] = 0.03f; affine.m[2][1] = -0.02f; affine.m[2][2] = 1.03f; affine.m[2][3] = 0.7f;
+        }
+        const float spacing[3] = { 2.5f * reference->dx, 2.5f * reference->dy, 2.5f * reference->dz };
+        NiftiImage grid, backward;
+        reg_createSymmetricControlPointGrids<float>(grid, backward, reference, reference, &affine, spacing);
+        REQUIRE(grid->num_ext == 2);
+        return grid;
     }
 
     static NiftiImage MakeReference(int dim, Geometry geometry) {
         constexpr NiftiImage::dim_t size = 12;
         vector<NiftiImage::dim_t> refDim(static_cast<size_t>(dim), size);
         NiftiImage reference(refDim, NIFTI_TYPE_FLOAT32);
-        if (geometry == Geometry::Oblique) {
+        if (geometry == Geometry::Oblique || geometry == Geometry::ObliqueAffineExtension) {
             setSform(reference, ObliqueSform(dim));
             reference->dx = reference->pixdim[1] = 1.4f;
             reference->dy = reference->pixdim[2] = 0.8f;
@@ -80,8 +108,7 @@ public:
             for (const Geometry geometry : Geometries) {
                 NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
-                // Grid spacing 2.5 voxels, so that A, inv(A) and inv(A)^T all differ
-                NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
+                NiftiImage controlPointGrid = MakeGrid(reference, geometry);
                 auto cpgPtr = controlPointGrid.data();
                 for (size_t j = 0; j < controlPointGrid.nVoxels(); j++)
                     cpgPtr[j] = static_cast<float>(cpgPtr[j]) + distr(gen);
@@ -123,7 +150,7 @@ public:
             for (const Geometry geometry : Geometries) {
                 NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
-                NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
+                NiftiImage controlPointGrid = MakeGrid(reference, geometry);
                 const auto nx = controlPointGrid->nx, ny = controlPointGrid->ny, nz = controlPointGrid->nz;
                 const size_t nodeNumber = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
                 const size_t node = static_cast<size_t>((nz / 2 * ny + ny / 2) * nx + nx / 2);

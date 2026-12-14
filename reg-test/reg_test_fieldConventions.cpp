@@ -14,6 +14,8 @@
         initialisation read the double field as float);
       - the Jacobian determinant of a 2D deformation field (its 3x3 matrix lacked the unit z term, so
         the determinant was always 0);
+      - the Jacobian of a velocity grid that carries the affine split around its exponentiation, as
+        reg_f3d -vel builds it from an input affine (reg_jacobian -jac/-jacL/-jacM on such a grid);
       - the conversion of an FSL FLIRT matrix, whose scaled-voxel space flips x for images with a
         positive voxel-to-world determinant, for every combination of determinant signs.
 */
@@ -62,6 +64,83 @@ TEST_CASE("The Jacobian determinant of a 2D deformation field", "[unit]") {
     for (size_t i = 0; i < jacobian.nVoxels(); ++i) {
         INFO("voxel " << i);
         REQUIRE(std::abs(det[i] - 1.08f) < 1e-5f);
+    }
+}
+
+TEST_CASE("The Jacobian of a velocity grid includes its affine extensions", "[unit]") {
+    // reg_f3d -vel with an input affine A gives the grid the square root of A twice, as extensions: the
+    // first is applied before the exponentiation and the second after it. With a zero velocity the
+    // transformation is A itself, so every Jacobian matrix is A; with a velocity the Jacobian has to match
+    // the one of the exponentiated dense field (reg_transform -def followed by reg_jacobian)
+    NiftiImage reference({ 24, 24, 24 }, NIFTI_TYPE_FLOAT32);
+    setAnisotropicSform(reference);
+    mat44 affine;
+    Mat44Eye(&affine);
+    affine.m[0][0] = 1.06f; affine.m[0][1] = 0.08f; affine.m[0][2] = -0.04f; affine.m[0][3] = 2.f;
+    affine.m[1][0] = -0.05f; affine.m[1][1] = 0.95f; affine.m[1][2] = 0.06f; affine.m[1][3] = -1.5f;
+    affine.m[2][0] = 0.03f; affine.m[2][1] = -0.02f; affine.m[2][2] = 1.03f; affine.m[2][3] = 0.7f;
+    const mat33 linear = Mat44ToMat33(&affine);
+    const double affineDet = nifti_mat33_determ(linear);
+
+    for (const float amplitude : { 0.f, 0.6f }) {
+        DYNAMIC_SECTION("velocity amplitude " << amplitude << " mm") {
+            const float spacing[3] = { 5 * reference->dx, 5 * reference->dy, 5 * reference->dz };
+            NiftiImage grid, backward;
+            reg_createSymmetricControlPointGrids<float>(grid, backward, reference, reference, &affine, spacing);
+            REQUIRE(grid->num_ext == 2);
+            grid->intent_p1 = SPLINE_VEL_GRID;
+            grid->intent_p2 = 6;
+            std::mt19937 gen(0);
+            std::uniform_real_distribution<float> distr(-amplitude, amplitude);
+            float *gridPtr = static_cast<float*>(grid->data);
+            for (size_t i = 0; i < grid.nVoxels(); ++i)
+                gridPtr[i] += distr(gen);
+
+            const size_t voxelNumber = reference.nVoxels();
+            vector<mat33> matrices(voxelNumber);
+            reg_spline_GetJacobianMatFromVelocityGrid(matrices.data(), grid, reference);
+            NiftiImage determinants(reference, NiftiImage::Copy::ImageInfoAndAllocData);
+            reg_spline_GetJacobianDetFromVelocityGrid(determinants, grid);
+            const float *det = static_cast<float*>(determinants->data);
+
+            if (amplitude == 0) {
+                double maxMatrixError = 0, maxDetError = 0;
+                for (size_t v = 0; v < voxelNumber; ++v) {
+                    for (int i = 0; i < 3; ++i)
+                        for (int j = 0; j < 3; ++j)
+                            maxMatrixError = std::max(maxMatrixError, (double)std::abs(matrices[v].m[i][j] - linear.m[i][j]));
+                    maxDetError = std::max(maxDetError, std::abs(det[v] - affineDet));
+                }
+                NR_COUT << "  zero velocity: max |J - A| = " << maxMatrixError << ", max |det - det(A)| = " << maxDetError << std::endl;
+                // The single-precision grid and field put the exponentiated transformation within about
+                // 3e-4 of A, through either route; an affine left out or exponentiated is off by percents
+                REQUIRE(maxMatrixError < 1e-3);
+                REQUIRE(maxDetError < 1e-3);
+            } else {
+                // Dense route, away from the border where the field's finite differences are one-sided
+                NiftiImage field = CreateDeformationField(reference);
+                reg_spline_getDefFieldFromVelocityGrid(grid, field, false);
+                NiftiImage denseDeterminants(reference, NiftiImage::Copy::ImageInfoAndAllocData);
+                reg_defField_getJacobianMap(field, denseDeterminants);
+                const float *dense = static_cast<float*>(denseDeterminants->data);
+                vector<double> differences;
+                double gridSum = 0, denseSum = 0;
+                for (int z = 2; z < 22; ++z)
+                    for (int y = 2; y < 22; ++y)
+                        for (int x = 2; x < 22; ++x) {
+                            const size_t v = (static_cast<size_t>(z) * 24 + y) * 24 + x;
+                            differences.push_back(std::abs(det[v] - dense[v]));
+                            gridSum += det[v]; denseSum += dense[v];
+                        }
+                std::sort(differences.begin(), differences.end());
+                const double median = differences[differences.size() / 2];
+                const double meanGrid = gridSum / differences.size(), meanDense = denseSum / differences.size();
+                NR_COUT << "  velocity: mean det grid " << meanGrid << ", dense " << meanDense << ", det(A) " << affineDet
+                        << ", median |difference| " << median << std::endl;
+                REQUIRE(std::abs(meanGrid - meanDense) < 2e-3);
+                REQUIRE(median < 5e-3);
+            }
+        }
     }
 }
 

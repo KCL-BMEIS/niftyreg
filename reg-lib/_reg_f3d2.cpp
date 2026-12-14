@@ -18,19 +18,12 @@ template <class T>
 reg_f3d2<T>::reg_f3d2(int refTimePoints, int floTimePoints):
     reg_f3d<T>::reg_f3d(refTimePoints, floTimePoints) {
     this->executableName = (char*)"NiftyReg F3D2";
-    inverseConsistencyWeight = 0;
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
 template<class T>
 void reg_f3d2<T>::SetFloatingMask(NiftiImage floatingMaskImageIn) {
     floatingMaskImage = floatingMaskImageIn;
-    NR_FUNC_CALLED();
-}
-/* *************************************************************** */
-template<class T>
-void reg_f3d2<T>::SetInverseConsistencyWeight(T w) {
-    inverseConsistencyWeight = w;
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
@@ -124,13 +117,12 @@ void reg_f3d2<T>::CheckParameters() {
 
     // NORMALISE THE OBJECTIVE FUNCTION WEIGHTS
     T penaltySum = (this->bendingEnergyWeight + this->linearEnergyWeight + this->jacobianLogWeight +
-                    inverseConsistencyWeight + this->landmarkRegWeight);
+                    this->landmarkRegWeight);
     if (penaltySum >= 1) {
         this->similarityWeight = 0;
         this->bendingEnergyWeight /= penaltySum;
         this->linearEnergyWeight /= penaltySum;
         this->jacobianLogWeight /= penaltySum;
-        inverseConsistencyWeight /= penaltySum;
         this->landmarkRegWeight /= penaltySum;
     } else this->similarityWeight = 1 - penaltySum;
 
@@ -568,9 +560,6 @@ void reg_f3d2<T>::Initialise() {
     else
         for (unsigned l = 0; l < imageCount; ++l)
             floatingMaskPyramid[l].reset(new int[this->floatingPyramid[l].nVoxelsPerVolume()]());
-
-    if (inverseConsistencyWeight > 0)
-        NR_VERBOSE("Inverse consistency error penalty term weight: "s + std::to_string(inverseConsistencyWeight));
 
     // Convert the control point grid into velocity field parametrisation
     this->controlPointGrid->intent_p1 = SPLINE_VEL_GRID;

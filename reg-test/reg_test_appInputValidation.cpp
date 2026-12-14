@@ -430,3 +430,23 @@ TEST_CASE("reg_transform treats a displacement velocity field like a deformation
         }
     }
 }
+
+TEST_CASE("reg_f3d warns that -fmask needs -vel", "[apps][validation]") {
+    // Without -vel the registration has no backward transformation, so a floating mask has nothing to act
+    // on: the run goes ahead, and says the mask is ignored
+    const Inputs in;
+    const std::string cpp = in.Out("cpp.nii"), res = in.Out("res.nii");
+    const vector<std::string> common = { "-ref", in.ref2d, "-flo", in.flo2d, "-ln", "1", "-maxit", "2",
+                                         "-cpp", cpp, "-res", res };
+    for (const bool velocity : { false, true }) {
+        SECTION(velocity ? "with -vel" : "without -vel") {
+            vector<std::string> args = common;
+            args.insert(args.end(), { "-fmask", in.mask2d });
+            if (velocity) args.push_back("-vel");
+            const RunResult result = Run(in.scratch, "reg_f3d", args);
+            INFO(result.output);
+            RequireCompleted(result, cpp);
+            REQUIRE((result.output.find("-fmask is only used with -vel") != std::string::npos) == !velocity);
+        }
+    }
+}
