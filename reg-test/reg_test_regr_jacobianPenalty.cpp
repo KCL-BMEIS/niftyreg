@@ -4,11 +4,15 @@
 /**
  *  Jacobian-determinant penalty (reg_f3d -jl) CPU vs CUDA regression test.
  *
- *  The value needs the world-to-voxel matrix of the grid (it maps the voxel-space spline derivatives
- *  to mm), while the gradient and the folding correction map voxel-space quantities back to mm and
- *  need the voxel-to-world matrix. Swapping the two only cancels for a grid with unit spacing and an
- *  identity orientation, so every case here uses a grid spacing other than 1 mm, and the oblique case
- *  adds a flipped, rotated, anisotropic orientation.
+ *  The determinants come from inv(A)·J, A being the grid voxel-to-world matrix, and the gradient and
+ *  the folding correction map the cofactor term to mm through inv(A)^T. Each platform builds these
+ *  matrices from the header itself, and a grid with unit spacing and an identity orientation makes
+ *  A, inv(A) and inv(A)^T all equal, which would hide a mix-up. Every case here therefore uses a grid
+ *  spacing other than 1 mm, and the oblique case adds a flipped, rotated, anisotropic orientation.
+ *
+ *  Both platforms sharing the same wrong convention would still pass here: the finite-difference
+ *  test (reg_test_jacobianPenalty) checks the CPU gradient against its value, and the folding cases
+ *  below check that the correction raises the folded determinants.
 **/
 
 class JacobianPenaltyTest {
@@ -36,7 +40,7 @@ protected:
 
     static NiftiImage MakeReference(int dim, bool oblique) {
         constexpr NiftiImage::dim_t size = 12;
-        vector<NiftiImage::dim_t> refDim(dim, size);
+        vector<NiftiImage::dim_t> refDim(static_cast<size_t>(dim), size);
         NiftiImage reference(refDim, NIFTI_TYPE_FLOAT32);
         if (oblique) {
             setSform(reference, ObliqueSform(dim));
@@ -66,7 +70,7 @@ public:
             for (const bool oblique : { false, true }) {
                 NiftiImage reference = MakeReference(dim, oblique);
                 NiftiImage floating(reference);
-                // Grid spacing 2.5 voxels: not 1 mm, so the two matrices cannot coincide
+                // Grid spacing 2.5 voxels, so that A, inv(A) and inv(A)^T all differ
                 NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
                 auto cpgPtr = controlPointGrid.data();
                 for (size_t j = 0; j < controlPointGrid.nVoxels(); j++)
@@ -111,13 +115,13 @@ public:
                 NiftiImage floating(reference);
                 NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
                 const auto nx = controlPointGrid->nx, ny = controlPointGrid->ny, nz = controlPointGrid->nz;
-                const size_t nodeNumber = static_cast<size_t>(nx) * ny * nz;
-                const size_t node = (nz / 2 * ny + ny / 2) * nx + nx / 2;
+                const size_t nodeNumber = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
+                const size_t node = static_cast<size_t>((nz / 2 * ny + ny / 2) * nx + nx / 2);
                 auto cpgPtr = controlPointGrid.data();
                 for (int c = 0; c < dim; c++) {
-                    const double here = cpgPtr[node + c * nodeNumber];
-                    const double next = cpgPtr[node + 1 + c * nodeNumber];
-                    cpgPtr[node + c * nodeNumber] = here + 8 * (next - here);
+                    const double here = cpgPtr[node + static_cast<size_t>(c) * nodeNumber];
+                    const double next = cpgPtr[node + 1 + static_cast<size_t>(c) * nodeNumber];
+                    cpgPtr[node + static_cast<size_t>(c) * nodeNumber] = here + 8 * (next - here);
                 }
 
                 for (const bool approx : { true, false }) {

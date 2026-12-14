@@ -1069,6 +1069,33 @@ __global__ void ComputeJacGradient3d(float4 *gradient,
     }
 }
 /* *************************************************************** */
+// Folding correction of one control point, as on the CPU (reg_spline_correctFolding*). foldingCorrection
+// is the gradient of the sum of the negative or zero determinants the node influences, with respect to the
+// node position in grid voxels, and reorientation maps it to mm. A non-zero component on any axis means
+// the node influences such a determinant; the node then moves by 0.2 mm along the mapped gradient
+__device__ static void ApplyFoldingCorrection2d(float4& controlPoint, const float2 foldingCorrection, const mat33& reorientation) {
+    if (foldingCorrection.x == 0.f && foldingCorrection.y == 0.f) return;
+    const float2 gradient = {
+        reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
+        reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
+    };
+    const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
+    if (norm > 0.f)
+        controlPoint = controlPoint + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
+}
+/* *************************************************************** */
+__device__ static void ApplyFoldingCorrection3d(float4& controlPoint, const float3 foldingCorrection, const mat33& reorientation) {
+    if (foldingCorrection.x == 0.f && foldingCorrection.y == 0.f && foldingCorrection.z == 0.f) return;
+    const float3 gradient = {
+        reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
+        reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
+        reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
+    };
+    const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
+    if (norm > 0.f)
+        controlPoint = controlPoint + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
+}
+/* *************************************************************** */
 __global__ void ApproxCorrectFolding2d(float4 *controlPointGrid,
                                        cudaTextureObject_t jacobianDeterminantTexture,
                                        cudaTextureObject_t jacobianMatricesTexture,
@@ -1103,16 +1130,7 @@ __global__ void ApproxCorrectFolding2d(float4 *controlPointGrid,
                 }
             }
         }
-        // Same test and 1/5 mm step as the 3D kernel and the CPU (reg_spline_correctFolding2D)
-        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f) {
-            const float2 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
-            };
-            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
-            if (norm > 0.f)
-                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
-        }
+        ApplyFoldingCorrection2d(controlPointGrid[tid], foldingCorrection, reorientation);
     }
 }
 /* *************************************************************** */
@@ -1166,19 +1184,7 @@ __global__ void ApproxCorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        // Any non-zero component means the node touches a fold; requiring all three would leave
-        // axis-aligned folds uncorrected. The step is 1/5 mm along the correction direction, as on the CPU
-        // (reg_spline_correctFolding3D), so both platforms move the grid identically
-        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f || foldingCorrection.z != 0.f) {
-            const float3 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
-                reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
-            };
-            const float norm = 5 * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            if (norm > 0.f)
-                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
-        }
+        ApplyFoldingCorrection3d(controlPointGrid[tid], foldingCorrection, reorientation);
     }
 }
 /* *************************************************************** */
@@ -1222,16 +1228,7 @@ __global__ void CorrectFolding2d(float4 *controlPointGrid,
                 }
             }
         }
-        // Same test and 1/5 mm step as the 3D kernel and the CPU (reg_spline_correctFolding2D)
-        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f) {
-            const float2 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
-            };
-            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
-            if (norm > 0.f)
-                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
-        }
+        ApplyFoldingCorrection2d(controlPointGrid[tid], foldingCorrection, reorientation);
     }
 }
 /* *************************************************************** */
@@ -1293,19 +1290,7 @@ __global__ void CorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        // Any non-zero component means the node touches a fold; requiring all three would leave
-        // axis-aligned folds uncorrected. The step is 1/5 mm along the correction direction, as on the CPU
-        // (reg_spline_correctFolding3D), so both platforms move the grid identically
-        if (foldingCorrection.x != 0.f || foldingCorrection.y != 0.f || foldingCorrection.z != 0.f) {
-            const float3 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
-                reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
-            };
-            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            if (norm > 0.f)
-                controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
-        }
+        ApplyFoldingCorrection3d(controlPointGrid[tid], foldingCorrection, reorientation);
     }
 }
 /* *************************************************************** */

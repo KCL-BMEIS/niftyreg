@@ -320,6 +320,20 @@ void ApproxBendingEnergyGradient(nifti_image *controlPointImage,
 template void ApproxBendingEnergyGradient<false>(nifti_image*, float4*, float4*, float);
 template void ApproxBendingEnergyGradient<true>(nifti_image*, float4*, float4*, float);
 /* *************************************************************** */
+// The Jacobian matrices of the -jl term are inv(A)·J, A being the grid voxel-to-world matrix and J the
+// spline derivatives with respect to the grid voxel indices, as on the CPU (reg_cubic_spline_jacobian*).
+// An identity transformation then has unit determinants whatever the grid spacing and orientation
+static mat33 JacobianReorientation(const nifti_image *controlPointImage) {
+    return Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
+}
+/* *************************************************************** */
+// Maps the cofactor term cof(M)·basis, the derivative of det(M) with respect to a node position in grid
+// voxels, to the derivative with respect to the node position in mm: M = inv(A)·J, so this goes through
+// inv(A)^T, as on the CPU (reg_spline_jacobianDetGradient*, reg_spline_correctFolding*)
+static mat33 JacobianGradientReorientation(const nifti_image *controlPointImage) {
+    return Mat33Trans(JacobianReorientation(controlPointImage));
+}
+/* *************************************************************** */
 void ComputeApproxJacobianValues(const nifti_image *controlPointImage,
                                  const float4 *controlPointImageCuda,
                                  float *jacobianMatricesCuda,
@@ -329,11 +343,7 @@ void ComputeApproxJacobianValues(const nifti_image *controlPointImage,
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
     auto controlPointTexture = Cuda::CreateTextureObject(controlPointImageCuda, controlPointNumber, cudaChannelFormatKindFloat, 4);
 
-    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion.
-    // Same matrix as the CPU (reg_cubic_spline_jacobian2D/3D); the voxel-to-real one would scale every
-    // determinant by the grid spacing to the power of the dimension, so -jl would see an identity grid
-    // as a large expansion and push the transformation towards compression
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
+    const mat33 reorientation = JacobianReorientation(controlPointImage);
 
     // The Jacobian matrix is computed for every control point
     if (controlPointImage->nz > 1) {
@@ -365,19 +375,14 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 referenceImageDims = make_int3(referenceImage->nx, referenceImage->ny, referenceImage->nz);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
-    // The kernels locate each reference voxel in the grid from its voxel index, so the spacing has to be
-    // in reference voxels, as in the gradient and folding kernels and on the CPU; the spacing in mm is
-    // only right for a reference with 1 mm voxels
+    // The kernels locate each reference voxel in the grid from its voxel index, so the spacing is expressed
+    // in reference voxels, as in the gradient and folding kernels and on the CPU
     const float3 controlPointVoxelSpacing = make_float3(controlPointImage->dx / referenceImage->dx,
                                                         controlPointImage->dy / referenceImage->dy,
                                                         controlPointImage->dz / referenceImage->dz);
     auto controlPointTexture = Cuda::CreateTextureObject(controlPointImageCuda, controlPointNumber, cudaChannelFormatKindFloat, 4);
 
-    // Need to reorient the Jacobian matrix using the header information - real to voxel conversion.
-    // Same matrix as the CPU (reg_cubic_spline_jacobian2D/3D); the voxel-to-real one would scale every
-    // determinant by the grid spacing to the power of the dimension, so -jl would see an identity grid
-    // as a large expansion and push the transformation towards compression
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_ijk : &controlPointImage->qto_ijk);
+    const mat33 reorientation = JacobianReorientation(controlPointImage);
 
     // The Jacobian matrix is computed for every voxel
     if (controlPointImage->nz > 1) {
@@ -403,44 +408,59 @@ void ComputeJacobianValues(const nifti_image *controlPointImage,
     }
 }
 /* *************************************************************** */
+// Jacobian matrices (3x3 in 3D, 2x2 in 2D) and determinants the -jl term is built from, at every control
+// point when approximating and at every reference voxel otherwise. The border control points have no
+// Jacobian of their own, so the penalty averages over the interior ones only, as on the CPU
+// (reg_spline_getJacobianPenaltyTerm). The caller frees both arrays
+struct JacobianPenaltyValues {
+    float *matricesCuda;
+    float *determinantsCuda;
+    size_t number;      // Entries in determinantsCuda
+    double count;       // Number of determinants the penalty averages over
+};
+static JacobianPenaltyValues ComputeJacobianPenaltyValues(const nifti_image *referenceImage,
+                                                          const nifti_image *controlPointImage,
+                                                          const float4 *controlPointImageCuda,
+                                                          const bool approx) {
+    JacobianPenaltyValues values;
+    const unsigned matrixSize = controlPointImage->nz > 1 ? 9 : 4;
+    if (approx) {
+        values.number = NiftiImage::calcVoxelNumber(controlPointImage, 3);
+        values.count = static_cast<double>(controlPointImage->nx - 2) * (controlPointImage->ny - 2);
+        if (controlPointImage->nz > 1)
+            values.count *= controlPointImage->nz - 2;
+    } else {
+        values.number = NiftiImage::calcVoxelNumber(referenceImage, 3);
+        values.count = static_cast<double>(values.number);
+    }
+    NR_CUDA_SAFE_CALL(cudaMalloc(&values.matricesCuda, matrixSize * values.number * sizeof(float)));
+    NR_CUDA_SAFE_CALL(cudaMalloc(&values.determinantsCuda, values.number * sizeof(float)));
+    if (approx)
+        ComputeApproxJacobianValues(controlPointImage, controlPointImageCuda, values.matricesCuda, values.determinantsCuda);
+    else ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, values.matricesCuda, values.determinantsCuda);
+    return values;
+}
+/* *************************************************************** */
+// Penalty value, i.e. the mean of log(det)^2. The determinants are overwritten
+static double JacobianPenaltyValue(float *determinantsCuda, const size_t number, const double count) {
+    const unsigned blocks = CudaContext::GetBlockSize()->LogSquaredValues;
+    const unsigned grids = Ceil<unsigned>(sqrtf((float)number / (float)blocks));
+    const dim3 gridDims(grids, grids, 1);
+    const dim3 blockDims(blocks, 1, 1);
+    LogSquaredValues<<<gridDims, blockDims>>>(determinantsCuda, (unsigned)number);
+    NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
+    return static_cast<double>(SumReduction(determinantsCuda, number)) / count;
+}
+/* *************************************************************** */
 double GetJacobianPenaltyTerm(const nifti_image *referenceImage,
                               const nifti_image *controlPointImage,
                               const float4 *controlPointImageCuda,
                               const bool approx) {
-    // The Jacobian matrices and determinants are computed
-    float *jacobianMatricesCuda, *jacobianDetCuda;
-    size_t jacNumber; double jacSum;
-    if (approx) {
-        jacNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
-        jacSum = (controlPointImage->nx - 2) * (controlPointImage->ny - 2);
-        if (controlPointImage->nz > 1)
-            jacSum *= controlPointImage->nz - 2;
-        // Allocate 3x3 matrices for 3D, and 2x2 matrices for 2D
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, (controlPointImage->nz > 1 ? 9 : 4) * jacNumber * sizeof(float)));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacNumber * sizeof(float)));
-        ComputeApproxJacobianValues(controlPointImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    } else {
-        jacNumber = NiftiImage::calcVoxelNumber(referenceImage, 3);
-        jacSum = static_cast<double>(jacNumber);
-        // Allocate 3x3 matrices for 3D, and 2x2 matrices for 2D
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, (controlPointImage->nz > 1 ? 9 : 4) * jacNumber * sizeof(float)));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacNumber * sizeof(float)));
-        ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    }
-    NR_CUDA_SAFE_CALL(cudaFree(jacobianMatricesCuda));
-
-    // The Jacobian determinant are squared and logged (might not be english but will do)
-    const unsigned blocks = CudaContext::GetBlockSize()->LogSquaredValues;
-    const unsigned grids = Ceil<unsigned>(sqrtf((float)jacNumber / (float)blocks));
-    const dim3 gridDims(grids, grids, 1);
-    const dim3 blockDims(blocks, 1, 1);
-    LogSquaredValues<<<gridDims, blockDims>>>(jacobianDetCuda, (unsigned)jacNumber);
-    NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
-
-    // Perform the reduction
-    const double penaltyTermValue = SumReduction(jacobianDetCuda, jacNumber);
-    NR_CUDA_SAFE_CALL(cudaFree(jacobianDetCuda));
-    return penaltyTermValue / jacSum;
+    const JacobianPenaltyValues values = ComputeJacobianPenaltyValues(referenceImage, controlPointImage, controlPointImageCuda, approx);
+    NR_CUDA_SAFE_CALL(cudaFree(values.matricesCuda));
+    const double penaltyTermValue = JacobianPenaltyValue(values.determinantsCuda, values.number, values.count);
+    NR_CUDA_SAFE_CALL(cudaFree(values.determinantsCuda));
+    return penaltyTermValue;
 }
 /* *************************************************************** */
 void GetJacobianPenaltyTermGradient(const nifti_image *referenceImage,
@@ -451,33 +471,16 @@ void GetJacobianPenaltyTermGradient(const nifti_image *referenceImage,
                                     const bool approx) {
     auto blockSize = CudaContext::GetBlockSize();
 
-    // The Jacobian matrices and determinants are computed
-    float *jacobianMatricesCuda, *jacobianDetCuda;
-    size_t jacNumber;
-    if (approx) {
-        jacNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
-        // Allocate 3x3 matrices for 3D, and 2x2 matrices for 2D
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, (controlPointImage->nz > 1 ? 9 : 4) * jacNumber * sizeof(float)));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacNumber * sizeof(float)));
-        ComputeApproxJacobianValues(controlPointImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    } else {
-        jacNumber = NiftiImage::calcVoxelNumber(referenceImage, 3);
-        // Allocate 3x3 matrices for 3D, and 2x2 matrices for 2D
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, (controlPointImage->nz > 1 ? 9 : 4) * jacNumber * sizeof(float)));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacNumber * sizeof(float)));
-        ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    }
-
-    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion,
-    // as on the CPU (reg_spline_jacobianDetGradient*, reg_spline_correctFolding*)
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
+    const JacobianPenaltyValues values = ComputeJacobianPenaltyValues(referenceImage, controlPointImage, controlPointImageCuda, approx);
+    float *jacobianMatricesCuda = values.matricesCuda, *jacobianDetCuda = values.determinantsCuda;
+    const size_t jacNumber = values.number;
+    const mat33 reorientation = JacobianGradientReorientation(controlPointImage);
 
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);
-    const float3 controlPointSpacing = make_float3(controlPointImage->dx, controlPointImage->dy, controlPointImage->dz);
-    const float3 weight = make_float3(referenceImage->dx * jacobianWeight / ((float)jacNumber * controlPointImage->dx),
-                                      referenceImage->dy * jacobianWeight / ((float)jacNumber * controlPointImage->dy),
-                                      referenceImage->dz * jacobianWeight / ((float)jacNumber * controlPointImage->dz));
+    // Same normalisation as the value (GetJacobianPenaltyTerm), so that this is the gradient of weight × value
+    const float ratio = static_cast<float>(static_cast<double>(jacobianWeight) / values.count);
+    const float3 weight = make_float3(ratio, ratio, ratio);
     auto jacobianDeterminantTexture = Cuda::CreateTextureObject(jacobianDetCuda, jacNumber, cudaChannelFormatKindFloat, 1);
     auto jacobianMatricesTexture = Cuda::CreateTextureObject(jacobianMatricesCuda, (controlPointImage->nz > 1 ? 9 : 4) * jacNumber,
                                                              cudaChannelFormatKindFloat, 1);
@@ -538,58 +541,27 @@ double CorrectFolding(const nifti_image *referenceImage,
                       const bool approx) {
     auto blockSize = CudaContext::GetBlockSize();
 
-    // The Jacobian matrices and determinants are computed, as 3x3 matrices in 3D and 2x2 matrices in 2D
     const bool is3d = controlPointImage->nz > 1;
     const unsigned matrixSize = is3d ? 9 : 4;
-    float *jacobianMatricesCuda, *jacobianDetCuda;
-    size_t jacobianDetSize, jacNumber;
-    double jacSum;
-    if (approx) {
-        jacNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
-        // Only the interior nodes carry a Jacobian; in 2D there is no z border to exclude
-        jacSum = (controlPointImage->nx - 2) * (controlPointImage->ny - 2);
-        if (controlPointImage->nz > 1)
-            jacSum *= controlPointImage->nz - 2;
-        jacobianDetSize = jacNumber * sizeof(float);
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, matrixSize * jacobianDetSize));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacobianDetSize));
-        ComputeApproxJacobianValues(controlPointImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    } else {
-        jacNumber = NiftiImage::calcVoxelNumber(referenceImage, 3);
-        jacSum = static_cast<double>(jacNumber);
-        jacobianDetSize = jacNumber * sizeof(float);
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianMatricesCuda, matrixSize * jacobianDetSize));
-        NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCuda, jacobianDetSize));
-        ComputeJacobianValues(controlPointImage, referenceImage, controlPointImageCuda, jacobianMatricesCuda, jacobianDetCuda);
-    }
+    const JacobianPenaltyValues values = ComputeJacobianPenaltyValues(referenceImage, controlPointImage, controlPointImageCuda, approx);
+    float *jacobianMatricesCuda = values.matricesCuda, *jacobianDetCuda = values.determinantsCuda;
+    const size_t jacNumber = values.number;
 
-    // Check if the Jacobian determinant average
-    float *jacobianDet2Cuda;
-    NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDet2Cuda, jacobianDetSize));
-    NR_CUDA_SAFE_CALL(cudaMemcpy(jacobianDet2Cuda, jacobianDetCuda, jacobianDetSize, cudaMemcpyDeviceToDevice));
-    const unsigned blocks = blockSize->LogSquaredValues;
-    const unsigned grids = Ceil<unsigned>(sqrtf((float)jacNumber / (float)blocks));
-    const dim3 gridDims(grids, grids, 1);
-    const dim3 blockDims(blocks, 1, 1);
-    LogSquaredValues<<<gridDims, blockDims>>>(jacobianDet2Cuda, (unsigned)jacNumber);
-    NR_CUDA_CHECK_KERNEL(gridDims, blockDims);
-    float *jacobianDet;
-    NR_CUDA_SAFE_CALL(cudaMallocHost(&jacobianDet, jacobianDetSize));
-    NR_CUDA_SAFE_CALL(cudaMemcpy(jacobianDet, jacobianDet2Cuda, jacobianDetSize, cudaMemcpyDeviceToHost));
-    NR_CUDA_SAFE_CALL(cudaFree(jacobianDet2Cuda));
-    double penaltyTermValue = 0;
-    for (int i = 0; i < jacNumber; ++i) penaltyTermValue += jacobianDet[i];
-    NR_CUDA_SAFE_CALL(cudaFreeHost(jacobianDet));
-    penaltyTermValue /= jacSum;
+    // Without a negative determinant the value is a number: it is returned and the grid is left as it is,
+    // as on the CPU (reg_spline_correctFolding*). The value is computed from a copy of the determinants,
+    // which the correction needs
+    float *jacobianDetCopyCuda;
+    NR_CUDA_SAFE_CALL(cudaMalloc(&jacobianDetCopyCuda, jacNumber * sizeof(float)));
+    NR_CUDA_SAFE_CALL(cudaMemcpy(jacobianDetCopyCuda, jacobianDetCuda, jacNumber * sizeof(float), cudaMemcpyDeviceToDevice));
+    const double penaltyTermValue = JacobianPenaltyValue(jacobianDetCopyCuda, jacNumber, values.count);
+    NR_CUDA_SAFE_CALL(cudaFree(jacobianDetCopyCuda));
     if (penaltyTermValue == penaltyTermValue) {
         NR_CUDA_SAFE_CALL(cudaFree(jacobianDetCuda));
         NR_CUDA_SAFE_CALL(cudaFree(jacobianMatricesCuda));
         return penaltyTermValue;
     }
 
-    // Need to disorient the Jacobian matrix using the header information - voxel to real conversion,
-    // as on the CPU (reg_spline_jacobianDetGradient*, reg_spline_correctFolding*)
-    const mat33 reorientation = Mat44ToMat33(controlPointImage->sform_code > 0 ? &controlPointImage->sto_xyz : &controlPointImage->qto_xyz);
+    const mat33 reorientation = JacobianGradientReorientation(controlPointImage);
 
     const size_t controlPointNumber = NiftiImage::calcVoxelNumber(controlPointImage, 3);
     const int3 controlPointImageDims = make_int3(controlPointImage->nx, controlPointImage->ny, controlPointImage->nz);

@@ -1324,22 +1324,18 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
    DataType *gradientImagePtrX = static_cast<DataType *>(gradientImage->data);
    DataType *gradientImagePtrY = &gradientImagePtrX[NiftiImage::calcVoxelNumber(gradientImage, 2)];
 
-   // Matrices to be used to convert the gradient from voxel to mm
+   // Matrix that maps the cofactor term to mm. The determinants are those of M = inv(A)·J, A being the grid
+   // voxel-to-world matrix (reg_cubic_spline_jacobian*), so the derivative of det(M) with respect to a node
+   // position in mm is inv(A)^T·cof(M)·basis
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
-   // Ratio to be used for normalisation
-   size_t jacobianNumber;
-   if(approximation)
-      jacobianNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 2);
-   else jacobianNumber = arraySize;
-   DataType ratio[2] =
-   {
-      referenceImage->dx*weight / ((DataType)jacobianNumber*splineControlPoint->dx),
-      referenceImage->dy*weight / ((DataType)jacobianNumber*splineControlPoint->dy)
-   };
+   // Same normalisation as the value (reg_spline_getJacobianPenaltyTerm): interior nodes when approximating,
+   // reference voxels otherwise, so that this is the gradient of weight × value
+   const DataType ratioValue = static_cast<DataType>(weight) / static_cast<DataType>(arraySize);
+   DataType ratio[2] = { ratioValue, ratioValue };
 
    // Only information at the control point position is considered
    if(approximation)
@@ -1408,7 +1404,6 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
                }// if y
                else coord+=3;
             }// y
-            // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
             gradientImagePtrX[index] += ratio[0] *
                   ( reorientation.m[0][0]*jacobianConstraint[0]
                   + reorientation.m[0][1]*jacobianConstraint[1]);
@@ -1506,7 +1501,6 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
                      }// x
                   }// if y
                }// y
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                gradientImagePtrX[index] += ratio[0] *
                      ( reorientation.m[0][0]*jacobianConstraint[0]
                      + reorientation.m[0][1]*jacobianConstraint[1]);
@@ -1554,23 +1548,18 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
    DataType *gradientImagePtrY = &gradientImagePtrX[voxelNumber];
    DataType *gradientImagePtrZ = &gradientImagePtrY[voxelNumber];
 
-   // Matrices to be used to convert the gradient from voxel to mm
+   // Matrix that maps the cofactor term to mm. The determinants are those of M = inv(A)·J, A being the grid
+   // voxel-to-world matrix (reg_cubic_spline_jacobian*), so the derivative of det(M) with respect to a node
+   // position in mm is inv(A)^T·cof(M)·basis
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
-   // Ratio to be used for normalisation
-   size_t jacobianNumber;
-   if(approximation)
-      jacobianNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
-   else jacobianNumber = arraySize;
-   DataType ratio[3] =
-   {
-      referenceImage->dx*weight / ((DataType)jacobianNumber*splineControlPoint->dx),
-      referenceImage->dy*weight / ((DataType)jacobianNumber*splineControlPoint->dy),
-      referenceImage->dz*weight / ((DataType)jacobianNumber*splineControlPoint->dz)
-   };
+   // Same normalisation as the value (reg_spline_getJacobianPenaltyTerm): interior nodes when approximating,
+   // reference voxels otherwise, so that this is the gradient of weight × value
+   const DataType ratioValue = static_cast<DataType>(weight) / static_cast<DataType>(arraySize);
+   DataType ratio[3] = { ratioValue, ratioValue, ratioValue };
 
    // Only information at the control point position is considered
    if(approximation)
@@ -1655,7 +1644,6 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
                   }// if z
                   else coord+=9;
                } // z
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                gradientImagePtrX[index] += ratio[0] *
                      ( reorientation.m[0][0]*jacobianConstraint[0]
                      + reorientation.m[0][1]*jacobianConstraint[1]
@@ -1775,7 +1763,6 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
                         }// y
                      }// if z
                   } // z
-                  // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                   gradientImagePtrX[index] += ratio[0] *
                         ( reorientation.m[0][0]*jacobianConstraint[0]
                         + reorientation.m[0][1]*jacobianConstraint[1]
@@ -1909,10 +1896,12 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
       return penaltyTerm/(double)(jacobianNumber);
    }
 
+   // Same voxel-to-mm mapping as the gradient (reg_spline_jacobianDetGradient*), so that the correction
+   // follows the steepest increase of the determinants with respect to the node positions in mm
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
    const size_t nodeNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
    DataType *controlPointPtrX = static_cast<DataType *>(splineControlPoint->data);
@@ -2038,14 +2027,14 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
                correctFolding=false;
 
                // Loop over the voxels the node influences, i.e. those whose first node lies in [y-3, y],
-               // so pixel/spacing in [y-3, y+1). The upper bound is a Ceil: with a Floor the last voxel
-               // is skipped whenever the spacing is not a whole number of voxels
-               for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+               // so pixel/spacing in [y-3, y+1). The spacing need not be a whole number of voxels,
+               // hence the Ceil on both bounds
+               for(pixelY=Ceil<int>(static_cast<DataType>(y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>(static_cast<DataType>(y+1)*gridVoxelSpacing[1]); pixelY++)
                {
                   if(pixelY>-1 && pixelY<referenceImage->ny)
                   {
 
-                     for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                     for(pixelX=Ceil<int>(static_cast<DataType>(x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>(static_cast<DataType>(x+1)*gridVoxelSpacing[0]); pixelX++)
                      {
                         if(pixelX>-1 && pixelX<referenceImage->nx)
                         {
@@ -2080,7 +2069,6 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
                      }// x
                   }// if y
                }// y
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                if(correctFolding)
                {
                   gradient[0] = reorientation.m[0][0]*foldingCorrection[0]
@@ -2155,10 +2143,12 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
       return penaltyTerm/(double)(jacobianNumber);
    }
 
+   // Same voxel-to-mm mapping as the gradient (reg_spline_jacobianDetGradient*), so that the correction
+   // follows the steepest increase of the determinants with respect to the node positions in mm
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
    const size_t nodeNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
    DataType *controlPointPtrX = static_cast<DataType *>(splineControlPoint->data);
@@ -2308,19 +2298,19 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
                   correctFolding=false;
 
                   // Loop over the voxels the node influences, i.e. those whose first node lies in [z-3, z],
-                  // so pixel/spacing in [z-3, z+1). The upper bound is a Ceil: with a Floor the last voxel
-                  // is skipped whenever the spacing is not a whole number of voxels
-                  for(pixelZ=Ceil<int>((z-3)*gridVoxelSpacing[2]); pixelZ<Ceil<int>((z+1)*gridVoxelSpacing[2]); pixelZ++)
+                  // so pixel/spacing in [z-3, z+1). The spacing need not be a whole number of voxels,
+                  // hence the Ceil on both bounds
+                  for(pixelZ=Ceil<int>(static_cast<DataType>(z-3)*gridVoxelSpacing[2]); pixelZ<Ceil<int>(static_cast<DataType>(z+1)*gridVoxelSpacing[2]); pixelZ++)
                   {
                      if(pixelZ>-1 && pixelZ<referenceImage->nz)
                      {
 
-                        for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+                        for(pixelY=Ceil<int>(static_cast<DataType>(y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>(static_cast<DataType>(y+1)*gridVoxelSpacing[1]); pixelY++)
                         {
                            if(pixelY>-1 && pixelY<referenceImage->ny)
                            {
 
-                              for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                              for(pixelX=Ceil<int>(static_cast<DataType>(x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>(static_cast<DataType>(x+1)*gridVoxelSpacing[0]); pixelX++)
                               {
                                  if(pixelX>-1 && pixelX<referenceImage->nx)
                                  {
@@ -2363,7 +2353,6 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
                         }// y
                      }// if z
                   } // z
-                  // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                   if(correctFolding)
                   {
                      gradient[0] = reorientation.m[0][0]*foldingCorrection[0]

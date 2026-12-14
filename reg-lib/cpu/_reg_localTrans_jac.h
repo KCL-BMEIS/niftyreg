@@ -25,14 +25,17 @@
 void reg_spline_GetJacobianMap(nifti_image *controlPointGridImage,
                                nifti_image *jacobianImage);
 /* *************************************************************** */
-/** @brief Compute the average Jacobian determinant
+/** @brief Compute the Jacobian determinant based penalty term, i.e. the
+ * mean of log(det)^2. The determinants are those of inv(A)·J, A being the
+ * voxel-to-world matrix of the grid and J the spline derivatives.
  * @param controlPointGridImage Image that contains the transformation
  * parametrisation.
  * @param referenceImage Image that defines the space of the deformation
  * field for the transformation
- * @param approx Approximate the average Jacobian determinant by using
- * only the information from the control point if the value is set to true;
- * all voxels are considered if the value is set to false.
+ * @param approx Average over the interior control points if the value is
+ * set to true; over every reference voxel if the value is set to false.
+ * @return The penalty value; NaN if any determinant is negative, infinite
+ * if one is zero
  */
 double reg_spline_getJacobianPenaltyTerm(nifti_image *controlPointGridImage,
                                          nifti_image *referenceImage,
@@ -49,11 +52,11 @@ double reg_spline_getJacobianPenaltyTerm(nifti_image *controlPointGridImage,
  * grid and that contains the gradient of the objective function.
  * The gradient of the Jacobian determinant based penalty term is added
  * to the current values
- * @param weight The gradient of the Euclidean displacement of the control
- * point position is weighted by this value
- * @param approx Approximate the gradient by using only the information
- * from the control point if the value is set to true; all voxels are
- * considered if the value is set to false.
+ * @param weight The added values are the gradient, with respect to the
+ * control point positions in mm, of weight times the value returned by
+ * reg_spline_getJacobianPenaltyTerm with the same approx flag
+ * @param approx Use the interior control points if the value is set to
+ * true; every reference voxel if the value is set to false.
  */
 void reg_spline_getJacobianPenaltyTermGradient(nifti_image *controlPointGridImage,
                                                nifti_image *referenceImage,
@@ -81,8 +84,14 @@ void reg_spline_GetJacobianMatrix(nifti_image *referenceImage,
  * @param controlPointGridImage Image that contains the cubic B-Spline
  * parametrisation
  * @param referenceImage Image that defines the space of the transformation
- * @param approx The function can be run be considering only the control
- * point position (approx==false) or every voxel (approx==true)
+ * @param approx Use the determinants at the interior control points
+ * (approx==true) or at every reference voxel (approx==false)
+ * @return If no determinant is negative, the grid is left unchanged and
+ * the value of reg_spline_getJacobianPenaltyTerm is returned. Otherwise
+ * every control point that influences a negative or zero determinant
+ * moves by 0.2 mm along the steepest increase of the sum of those
+ * determinants, and NaN is returned so that the caller evaluates the grid
+ * again.
  */
 double reg_spline_correctFolding(nifti_image *controlPointGridImage,
                                  nifti_image *referenceImage,
