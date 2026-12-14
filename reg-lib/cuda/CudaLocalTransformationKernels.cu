@@ -628,6 +628,8 @@ __global__ void GetApproxJacobianValues3d(float *jacobianMatrices,
     }
 }
 /* *************************************************************** */
+// See GetJacobianValues3d for aligned and voxelToGrid
+template<bool aligned>
 __global__ void GetJacobianValues2d(float *jacobianMatrices,
                                     float *jacobianDet,
                                     cudaTextureObject_t controlPointTexture,
@@ -635,21 +637,31 @@ __global__ void GetJacobianValues2d(float *jacobianMatrices,
                                     const float3 controlPointSpacing,
                                     const int3 referenceImageDims,
                                     const unsigned voxelNumber,
-                                    const mat33 reorientation) {
+                                    const mat33 reorientation,
+                                    const mat44 voxelToGrid) {
     const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid < voxelNumber) {
         const auto [x, y, z] = IndexToDims<false>(tid, referenceImageDims);
 
-        // the "nearest previous" node is determined [0,0,0]
-        const int2 nodePre = { Floor<int>((float)x / controlPointSpacing.x), Floor<int>((float)y / controlPointSpacing.y) };
+        // the "nearest previous" node is determined [0,0,0], with the position relative to it
+        int2 nodePre;
+        float2 relativePosition;
+        if constexpr (aligned) {
+            nodePre = make_int2(Floor<int>((float)x / controlPointSpacing.x), Floor<int>((float)y / controlPointSpacing.y));
+            relativePosition = make_float2(fabsf((float)x / controlPointSpacing.x - (float)nodePre.x),
+                                           fabsf((float)y / controlPointSpacing.y - (float)nodePre.y));
+        } else {
+            const float voxel[3] = { (float)x, (float)y, 0.f };
+            float grid[3];
+            Mat44Mul(voxelToGrid, voxel, grid);
+            const int2 gridFloor = make_int2(Floor<int>(grid[0]), Floor<int>(grid[1]));
+            nodePre = make_int2(gridFloor.x - 1, gridFloor.y - 1);
+            relativePosition = make_float2(grid[0] - gridFloor.x, grid[1] - gridFloor.y);
+        }
 
-        float xBasis[4], yBasis[4], xFirst[4], yFirst[4], relative;
-
-        relative = fabsf((float)x / controlPointSpacing.x - (float)nodePre.x);
-        GetFirstBSplineValues(relative, xBasis, xFirst);
-
-        relative = fabsf((float)y / controlPointSpacing.y - (float)nodePre.y);
-        GetFirstBSplineValues(relative, yBasis, yFirst);
+        float xBasis[4], yBasis[4], xFirst[4], yFirst[4];
+        GetFirstBSplineValues(relativePosition.x, xBasis, xFirst);
+        GetFirstBSplineValues(relativePosition.y, yBasis, yFirst);
 
         float2 tx{}, ty{};
         for (int b = 0; b < 4; ++b) {
@@ -695,6 +707,10 @@ __global__ void GetJacobianValues2d(float *jacobianMatrices,
     }
 }
 /* *************************************************************** */
+// aligned: the grid and the reference image are aligned, and a voxel is located in the grid from its index
+// and the grid spacing in voxels. Otherwise, e.g. for a grid with an affine extension, it is located through
+// voxelToGrid, with the same single-precision positions as on the CPU (reg_cubic_spline_jacobian3D)
+template<bool aligned>
 __global__ void GetJacobianValues3d(float *jacobianMatrices,
                                     float *jacobianDet,
                                     cudaTextureObject_t controlPointTexture,
@@ -702,32 +718,39 @@ __global__ void GetJacobianValues3d(float *jacobianMatrices,
                                     const float3 controlPointSpacing,
                                     const int3 referenceImageDims,
                                     const unsigned voxelNumber,
-                                    const mat33 reorientation) {
+                                    const mat33 reorientation,
+                                    const mat44 voxelToGrid) {
     const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid < voxelNumber) {
         const auto [x, y, z] = IndexToDims<true>(tid, referenceImageDims);
 
-        // the "nearest previous" node is determined [0,0,0]
-        const int3 nodePre = {
-            Floor<int>((float)x / controlPointSpacing.x),
-            Floor<int>((float)y / controlPointSpacing.y),
-            Floor<int>((float)z / controlPointSpacing.z)
-        };
+        // the "nearest previous" node is determined [0,0,0], with the position relative to it
+        int3 nodePre;
+        float3 relativePosition;
+        if constexpr (aligned) {
+            nodePre = make_int3(Floor<int>((float)x / controlPointSpacing.x),
+                                Floor<int>((float)y / controlPointSpacing.y),
+                                Floor<int>((float)z / controlPointSpacing.z));
+            relativePosition = make_float3(fabsf((float)x / controlPointSpacing.x - (float)nodePre.x),
+                                           fabsf((float)y / controlPointSpacing.y - (float)nodePre.y),
+                                           fabsf((float)z / controlPointSpacing.z - (float)nodePre.z));
+        } else {
+            const float voxel[3] = { (float)x, (float)y, (float)z };
+            float grid[3];
+            Mat44Mul(voxelToGrid, voxel, grid);
+            const int3 gridFloor = make_int3(Floor<int>(grid[0]), Floor<int>(grid[1]), Floor<int>(grid[2]));
+            nodePre = make_int3(gridFloor.x - 1, gridFloor.y - 1, gridFloor.z - 1);
+            relativePosition = make_float3(grid[0] - gridFloor.x, grid[1] - gridFloor.y, grid[2] - gridFloor.z);
+        }
 
         extern __shared__ float yFirst[];
         float *zFirst = &yFirst[4 * blockDim.x * blockDim.y * blockDim.z];
 
-        float xBasis[4], yBasis[4], zBasis[4], xFirst[4], relative;
+        float xBasis[4], yBasis[4], zBasis[4], xFirst[4];
         const unsigned sharedMemIndex = 4 * threadIdx.x;
-
-        relative = fabsf((float)x / controlPointSpacing.x - (float)nodePre.x);
-        GetFirstBSplineValues(relative, xBasis, xFirst);
-
-        relative = fabsf((float)y / controlPointSpacing.y - (float)nodePre.y);
-        GetFirstBSplineValues(relative, yBasis, &yFirst[sharedMemIndex]);
-
-        relative = fabsf((float)z / controlPointSpacing.z - (float)nodePre.z);
-        GetFirstBSplineValues(relative, zBasis, &zFirst[sharedMemIndex]);
+        GetFirstBSplineValues(relativePosition.x, xBasis, xFirst);
+        GetFirstBSplineValues(relativePosition.y, yBasis, &yFirst[sharedMemIndex]);
+        GetFirstBSplineValues(relativePosition.z, zBasis, &zFirst[sharedMemIndex]);
 
         float3 tx{}, ty{}, tz{};
         for (int c = 0; c < 4; ++c) {
@@ -1069,11 +1092,187 @@ __global__ void ComputeJacGradient3d(float4 *gradient,
     }
 }
 /* *************************************************************** */
+// Jacobian matrix stored for a voxel or control point, row by row: 3x3 in 3D, 2x2 in 2D
+template<bool is3d>
+__device__ __inline__ void FetchJacobianMatrix(cudaTextureObject_t jacobianMatricesTexture, const int index, float *jacobianMatrix) {
+    constexpr int size = is3d ? 9 : 4;
+    for (int i = 0; i < size; ++i)
+        jacobianMatrix[i] = tex1Dfetch<float>(jacobianMatricesTexture, index * size + i);
+}
+/* *************************************************************** */
+// Calls function(voxelIndex, value, first) for every reference voxel within the support of the control point
+// node, on a grid that is not aligned with the reference image, as reg_spline_forEachVoxelOfNode does on the
+// CPU: a voxel at grid position u depends on the control points floor(u)-1 .. floor(u)+2 along each axis, so
+// the bounding box in the reference image of [node-2, node+2) is scanned and each voxel is checked. value[a]
+// and first[a] are the control point's basis value and derivative at the voxel along grid axis a (value[2] = 1
+// and first[2] = 0 in 2D)
+template<bool is3d, typename Function>
+__device__ void ForEachVoxelOfNode(const int3 node,
+                                   const int3 referenceImageDims,
+                                   const mat44& voxelToGrid,
+                                   const mat44& gridToVoxel,
+                                   Function&& function) {
+    constexpr int dim = is3d ? 3 : 2;
+    const int nodeIndex[3] = { node.x, node.y, node.z };
+    const int imageSize[3] = { referenceImageDims.x, referenceImageDims.y, is3d ? referenceImageDims.z : 1 };
+    float low[3] = { 0, 0, 0 }, high[3] = { 0, 0, 0 };
+    for (int corner = 0; corner < (is3d ? 8 : 4); ++corner) {
+        const float gridCorner[3] = { (float)(node.x + ((corner & 1) ? 2 : -2)),
+                                      (float)(node.y + ((corner & 2) ? 2 : -2)),
+                                      is3d ? (float)(node.z + ((corner & 4) ? 2 : -2)) : 0.f };
+        float voxelCorner[3];
+        Mat44Mul(gridToVoxel, gridCorner, voxelCorner);
+        for (int a = 0; a < dim; ++a) {
+            if (corner == 0 || voxelCorner[a] < low[a]) low[a] = voxelCorner[a];
+            if (corner == 0 || voxelCorner[a] > high[a]) high[a] = voxelCorner[a];
+        }
+    }
+    int start[3] = { 0, 0, 0 }, end[3] = { 0, 0, 0 };
+    for (int a = 0; a < dim; ++a) {
+        start[a] = max(0, Floor<int>(low[a]) - 1);
+        end[a] = min(imageSize[a] - 1, Ceil<int>(high[a]) + 1);
+    }
+    for (int pixelZ = start[2]; pixelZ <= end[2]; ++pixelZ) {
+        for (int pixelY = start[1]; pixelY <= end[1]; ++pixelY) {
+            for (int pixelX = start[0]; pixelX <= end[0]; ++pixelX) {
+                const float voxel[3] = { (float)pixelX, (float)pixelY, (float)pixelZ };
+                float grid[3];
+                Mat44Mul(voxelToGrid, voxel, grid);
+                float value[3] = { 1.f, 1.f, 1.f }, first[3] = { 0.f, 0.f, 0.f };
+                bool inSupport = true;
+                for (int a = 0; a < dim && inSupport; ++a) {
+                    const int pre = Floor<int>(grid[a]);
+                    const int index = nodeIndex[a] - (pre - 1);
+                    inSupport = index >= 0 && index < 4;
+                    if (inSupport) {
+                        float values[4], firsts[4];
+                        GetFirstBSplineValues(grid[a] - pre, values, firsts);
+                        value[a] = values[index];
+                        first[a] = firsts[index];
+                    }
+                }
+                if (!inSupport) continue;
+                function((pixelZ * imageSize[1] + pixelY) * imageSize[0] + pixelX, value, first);
+            }
+        }
+    }
+}
+/* *************************************************************** */
+// Exact gradient (ComputeJacGradient2d/3d) for a grid that is not aligned with the reference image
+template<bool is3d>
+__global__ void ComputeJacGradientUnaligned(float4 *gradient,
+                                            cudaTextureObject_t jacobianDeterminantTexture,
+                                            cudaTextureObject_t jacobianMatricesTexture,
+                                            const int3 controlPointImageDims,
+                                            const unsigned controlPointNumber,
+                                            const int3 referenceImageDims,
+                                            const mat44 voxelToGrid,
+                                            const mat44 gridToVoxel,
+                                            const mat33 reorientation,
+                                            const float3 weight) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<is3d>(tid, controlPointImageDims);
+        float3 jacobianGradient{};
+        float2 jacobianGradient2d{};
+        ForEachVoxelOfNode<is3d>(make_int3(x, y, z), referenceImageDims, voxelToGrid, gridToVoxel,
+                                 [&](const int voxelIndex, const float *value, const float *first) {
+            const float3 basisValues = make_float3(first[0] * value[1] * value[2], value[0] * first[1] * value[2],
+                                                   value[0] * value[1] * first[2]);
+            float detJac = tex1Dfetch<float>(jacobianDeterminantTexture, voxelIndex);
+            if (detJac > 0.f) {
+                detJac = 2.f * logf(detJac) / detJac;
+                float jacobianMatrix[is3d ? 9 : 4];
+                FetchJacobianMatrix<is3d>(jacobianMatricesTexture, voxelIndex, jacobianMatrix);
+                if constexpr (is3d)
+                    GetJacobianGradientValues3d(jacobianMatrix, detJac, basisValues.x, basisValues.y, basisValues.z, &jacobianGradient);
+                else GetJacobianGradientValues2d(jacobianMatrix, detJac, basisValues.x, basisValues.y, &jacobianGradient2d);
+            }
+        });
+        if constexpr (is3d) {
+            gradient[tid] = gradient[tid] + make_float4(
+                weight.x * (reorientation.m[0][0] * jacobianGradient.x + reorientation.m[0][1] * jacobianGradient.y + reorientation.m[0][2] * jacobianGradient.z),
+                weight.y * (reorientation.m[1][0] * jacobianGradient.x + reorientation.m[1][1] * jacobianGradient.y + reorientation.m[1][2] * jacobianGradient.z),
+                weight.z * (reorientation.m[2][0] * jacobianGradient.x + reorientation.m[2][1] * jacobianGradient.y + reorientation.m[2][2] * jacobianGradient.z),
+                0.f);
+        } else {
+            gradient[tid] = gradient[tid] + make_float4(
+                weight.x * (reorientation.m[0][0] * jacobianGradient2d.x + reorientation.m[0][1] * jacobianGradient2d.y),
+                weight.y * (reorientation.m[1][0] * jacobianGradient2d.x + reorientation.m[1][1] * jacobianGradient2d.y),
+                0.f, 0.f);
+        }
+    }
+}
+/* *************************************************************** */
+// Folding correction of one control point, as on the CPU (reg_spline_correctFolding*). foldingCorrection
+// is the gradient of the sum of the negative or zero determinants the node influences, with respect to the
+// node position in grid voxels, and reorientation maps it to mm. A non-zero component on any axis means
+// the node influences such a determinant; the node then moves by 0.2 mm along the mapped gradient
+__device__ static void ApplyFoldingCorrection2d(float4& controlPoint, const float2 foldingCorrection, const mat33& reorientation) {
+    if (foldingCorrection.x == 0.f && foldingCorrection.y == 0.f) return;
+    const float2 gradient = {
+        reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y,
+        reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y
+    };
+    const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y);
+    if (norm > 0.f)
+        controlPoint = controlPoint + make_float4(gradient.x / norm, gradient.y / norm, 0.f, 0.f);
+}
+/* *************************************************************** */
+__device__ static void ApplyFoldingCorrection3d(float4& controlPoint, const float3 foldingCorrection, const mat33& reorientation) {
+    if (foldingCorrection.x == 0.f && foldingCorrection.y == 0.f && foldingCorrection.z == 0.f) return;
+    const float3 gradient = {
+        reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
+        reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
+        reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
+    };
+    const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
+    if (norm > 0.f)
+        controlPoint = controlPoint + make_float4(gradient.x / norm, gradient.y / norm, gradient.z / norm, 0.f);
+}
+/* *************************************************************** */
+__global__ void ApproxCorrectFolding2d(float4 *controlPointGrid,
+                                       cudaTextureObject_t jacobianDeterminantTexture,
+                                       cudaTextureObject_t jacobianMatricesTexture,
+                                       const int3 controlPointImageDims,
+                                       const unsigned controlPointNumber,
+                                       const mat33 reorientation) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<false>(tid, controlPointImageDims);
+
+        float2 foldingCorrection{};
+        for (int pixelY = y - 1; pixelY < y + 2; ++pixelY) {
+            if (0 < pixelY && pixelY < controlPointImageDims.y - 1) {
+                for (int pixelX = x - 1; pixelX < x + 2; ++pixelX) {
+                    if (0 < pixelX && pixelX < controlPointImageDims.x - 1) {
+                        int jacIndex = pixelY * controlPointImageDims.x + pixelX;
+                        const float detJac = tex1Dfetch<float>(jacobianDeterminantTexture, jacIndex);
+                        if (detJac <= 0.f) {
+                            float jacobianMatrix[4];
+                            jacIndex *= 4;
+                            jacobianMatrix[0] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[1] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[2] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[3] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex);
+
+                            float xBasis, xFirst, yBasis, yFirst;
+                            GetBSplineBasisValue(0.f, x - pixelX + 1, &xBasis, &xFirst);
+                            GetBSplineBasisValue(0.f, y - pixelY + 1, &yBasis, &yFirst);
+                            GetJacobianGradientValues2d(jacobianMatrix, 1.f, xFirst * yBasis, xBasis * yFirst, &foldingCorrection);
+                        }
+                    }
+                }
+            }
+        }
+        ApplyFoldingCorrection2d(controlPointGrid[tid], foldingCorrection, reorientation);
+    }
+}
+/* *************************************************************** */
 __global__ void ApproxCorrectFolding3d(float4 *controlPointGrid,
                                        cudaTextureObject_t jacobianDeterminantTexture,
                                        cudaTextureObject_t jacobianMatricesTexture,
                                        const int3 controlPointImageDims,
-                                       const float3 controlPointSpacing,
                                        const unsigned controlPointNumber,
                                        const mat33 reorientation) {
     const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1120,17 +1319,51 @@ __global__ void ApproxCorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        if (foldingCorrection.x != 0.f && foldingCorrection.y != 0.f && foldingCorrection.z != 0.f) {
-            const float3 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
-                reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
-            };
-            const float norm = 5 * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x * controlPointSpacing.x / norm,
-                                                                        gradient.y * controlPointSpacing.y / norm,
-                                                                        gradient.z * controlPointSpacing.z / norm, 0.f);
+        ApplyFoldingCorrection3d(controlPointGrid[tid], foldingCorrection, reorientation);
+    }
+}
+/* *************************************************************** */
+__global__ void CorrectFolding2d(float4 *controlPointGrid,
+                                 cudaTextureObject_t jacobianDeterminantTexture,
+                                 cudaTextureObject_t jacobianMatricesTexture,
+                                 const int3 controlPointImageDims,
+                                 const float3 controlPointVoxelSpacing,
+                                 const unsigned controlPointNumber,
+                                 const int3 referenceImageDims,
+                                 const mat33 reorientation) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<false>(tid, controlPointImageDims);
+
+        float2 foldingCorrection{};
+        for (int pixelY = Ceil<int>((y - 3) * controlPointVoxelSpacing.y); pixelY < Ceil<int>((y + 1) * controlPointVoxelSpacing.y); ++pixelY) {
+            if (-1 < pixelY && pixelY < referenceImageDims.y) {
+                for (int pixelX = Ceil<int>((x - 3) * controlPointVoxelSpacing.x); pixelX < Ceil<int>((x + 1) * controlPointVoxelSpacing.x); ++pixelX) {
+                    if (-1 < pixelX && pixelX < referenceImageDims.x) {
+                        int jacIndex = pixelY * referenceImageDims.x + pixelX;
+                        const float detJac = tex1Dfetch<float>(jacobianDeterminantTexture, jacIndex);
+                        if (detJac <= 0.f) {
+                            float jacobianMatrix[4];
+                            jacIndex *= 4;
+                            jacobianMatrix[0] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[1] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[2] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex++);
+                            jacobianMatrix[3] = tex1Dfetch<float>(jacobianMatricesTexture, jacIndex);
+
+                            float xBasis, xFirst, yBasis, yFirst;
+                            int pre = (int)((float)pixelX / controlPointVoxelSpacing.x);
+                            float basis = (float)pixelX / controlPointVoxelSpacing.x - (float)pre;
+                            GetBSplineBasisValue(basis, x - pre, &xBasis, &xFirst);
+                            pre = (int)((float)pixelY / controlPointVoxelSpacing.y);
+                            basis = (float)pixelY / controlPointVoxelSpacing.y - (float)pre;
+                            GetBSplineBasisValue(basis, y - pre, &yBasis, &yFirst);
+                            GetJacobianGradientValues2d(jacobianMatrix, 1.f, xFirst * yBasis, xBasis * yFirst, &foldingCorrection);
+                        }
+                    }
+                }
+            }
         }
+        ApplyFoldingCorrection2d(controlPointGrid[tid], foldingCorrection, reorientation);
     }
 }
 /* *************************************************************** */
@@ -1138,7 +1371,6 @@ __global__ void CorrectFolding3d(float4 *controlPointGrid,
                                  cudaTextureObject_t jacobianDeterminantTexture,
                                  cudaTextureObject_t jacobianMatricesTexture,
                                  const int3 controlPointImageDims,
-                                 const float3 controlPointSpacing,
                                  const float3 controlPointVoxelSpacing,
                                  const unsigned controlPointNumber,
                                  const int3 referenceImageDims,
@@ -1193,17 +1425,128 @@ __global__ void CorrectFolding3d(float4 *controlPointGrid,
                 }
             }
         }
-        if (foldingCorrection.x != 0.f && foldingCorrection.y != 0.f && foldingCorrection.z != 0.f) {
-            const float3 gradient = {
-                reorientation.m[0][0] * foldingCorrection.x + reorientation.m[0][1] * foldingCorrection.y + reorientation.m[0][2] * foldingCorrection.z,
-                reorientation.m[1][0] * foldingCorrection.x + reorientation.m[1][1] * foldingCorrection.y + reorientation.m[1][2] * foldingCorrection.z,
-                reorientation.m[2][0] * foldingCorrection.x + reorientation.m[2][1] * foldingCorrection.y + reorientation.m[2][2] * foldingCorrection.z
-            };
-            const float norm = 5.f * sqrtf(gradient.x * gradient.x + gradient.y * gradient.y + gradient.z * gradient.z);
-            controlPointGrid[tid] = controlPointGrid[tid] + make_float4(gradient.x * controlPointSpacing.x / norm,
-                                                                        gradient.y * controlPointSpacing.y / norm,
-                                                                        gradient.z * controlPointSpacing.z / norm, 0.f);
+        ApplyFoldingCorrection3d(controlPointGrid[tid], foldingCorrection, reorientation);
+    }
+}
+/* *************************************************************** */
+// Exact folding correction (CorrectFolding2d/3d) for a grid that is not aligned with the reference image
+template<bool is3d>
+__global__ void CorrectFoldingUnaligned(float4 *controlPointGrid,
+                                        cudaTextureObject_t jacobianDeterminantTexture,
+                                        cudaTextureObject_t jacobianMatricesTexture,
+                                        const int3 controlPointImageDims,
+                                        const unsigned controlPointNumber,
+                                        const int3 referenceImageDims,
+                                        const mat44 voxelToGrid,
+                                        const mat44 gridToVoxel,
+                                        const mat33 reorientation) {
+    const unsigned tid = (blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < controlPointNumber) {
+        const auto [x, y, z] = IndexToDims<is3d>(tid, controlPointImageDims);
+        float3 foldingCorrection{};
+        float2 foldingCorrection2d{};
+        ForEachVoxelOfNode<is3d>(make_int3(x, y, z), referenceImageDims, voxelToGrid, gridToVoxel,
+                                 [&](const int voxelIndex, const float *value, const float *first) {
+            const float3 basisValues = make_float3(first[0] * value[1] * value[2], value[0] * first[1] * value[2],
+                                                   value[0] * value[1] * first[2]);
+            if (tex1Dfetch<float>(jacobianDeterminantTexture, voxelIndex) <= 0.f) {
+                float jacobianMatrix[is3d ? 9 : 4];
+                FetchJacobianMatrix<is3d>(jacobianMatricesTexture, voxelIndex, jacobianMatrix);
+                if constexpr (is3d)
+                    GetJacobianGradientValues3d(jacobianMatrix, 1.f, basisValues.x, basisValues.y, basisValues.z, &foldingCorrection);
+                else GetJacobianGradientValues2d(jacobianMatrix, 1.f, basisValues.x, basisValues.y, &foldingCorrection2d);
+            }
+        });
+        if constexpr (is3d)
+            ApplyFoldingCorrection3d(controlPointGrid[tid], foldingCorrection, reorientation);
+        else ApplyFoldingCorrection2d(controlPointGrid[tid], foldingCorrection2d, reorientation);
+    }
+}
+/* *************************************************************** */
+// Threads per block of VoxelCentricToNodeCentricUnalignedKernel
+constexpr unsigned VoxelCentricToNodeCentricUnalignedThreads = 128;
+/* *************************************************************** */
+// Gradient of the control points of a grid with an affine extension, from the voxel-based gradient (not
+// convolved), as reg_voxelCentricToNodeCentricUnaligned on the CPU: the B-spline sum of each control point
+// over the voxels, reoriented by the transpose of reorientation. One block per control point: its threads
+// share the voxels of the bounding box of the control point's support and their partial sums are added in a
+// fixed order, so that the result does not depend on the scheduling
+template<bool is3d>
+__global__ void VoxelCentricToNodeCentricUnalignedKernel(float4 *nodeImageCuda,
+                                                         const float4 *voxelImageCuda,
+                                                         const int3 nodeImageDims,
+                                                         const unsigned nodeNumber,
+                                                         const int3 voxelImageDims,
+                                                         const mat44 voxelToGrid,
+                                                         const mat44 gridToVoxel,
+                                                         const mat33 reorientation,
+                                                         const float weight) {
+    constexpr unsigned threads = VoxelCentricToNodeCentricUnalignedThreads;
+    const unsigned nodeIndex = blockIdx.y * gridDim.x + blockIdx.x;
+    if (nodeIndex >= nodeNumber) return;
+    const auto [x, y, z] = IndexToDims<is3d>(nodeIndex, nodeImageDims);
+    const int node[3] = { x, y, z };
+    constexpr int dim = is3d ? 3 : 2;
+
+    // Voxels mapped into [node-2, node+2) along each grid axis, bounded in the reference image
+    float low[3] = { 0, 0, 0 }, high[3] = { 0, 0, 0 };
+    for (int corner = 0; corner < (is3d ? 8 : 4); ++corner) {
+        const float gridCorner[3] = { (float)(node[0] + ((corner & 1) ? 2 : -2)),
+                                      (float)(node[1] + ((corner & 2) ? 2 : -2)),
+                                      is3d ? (float)(node[2] + ((corner & 4) ? 2 : -2)) : 0.f };
+        for (int a = 0; a < dim; ++a) {
+            const float v = gridToVoxel.m[a][0] * gridCorner[0] + gridToVoxel.m[a][1] * gridCorner[1] +
+                            gridToVoxel.m[a][2] * gridCorner[2] + gridToVoxel.m[a][3];
+            if (corner == 0 || v < low[a]) low[a] = v;
+            if (corner == 0 || v > high[a]) high[a] = v;
         }
+    }
+    const int imageSize[3] = { voxelImageDims.x, voxelImageDims.y, is3d ? voxelImageDims.z : 1 };
+    int start[3] = { 0, 0, 0 }, count[3] = { 1, 1, 1 };
+    for (int a = 0; a < dim; ++a) {
+        start[a] = max(0, Floor<int>(low[a]) - 1);
+        count[a] = max(0, min(imageSize[a] - 1, Ceil<int>(high[a]) + 1) - start[a] + 1);
+    }
+
+    float3 sum{};
+    const int boxCount = count[0] * count[1] * count[2];
+    for (int i = threadIdx.x; i < boxCount; i += threads) {
+        const int voxel[3] = { start[0] + i % count[0], start[1] + (i / count[0]) % count[1], start[2] + i / (count[0] * count[1]) };
+        float basis = 1.f;
+        for (int a = 0; a < dim && basis != 0.f; ++a) {
+            const float grid = voxelToGrid.m[a][0] * voxel[0] + voxelToGrid.m[a][1] * voxel[1] +
+                               voxelToGrid.m[a][2] * voxel[2] + voxelToGrid.m[a][3];
+            const int pre = Floor<int>(grid);
+            const int index = node[a] - (pre - 1);
+            float value = 0.f, first;
+            if (0 <= index && index < 4)
+                GetBSplineBasisValue(grid - pre, index, &value, &first);
+            basis *= value;
+        }
+        if (basis == 0.f) continue;
+        const float4 gradient = voxelImageCuda[(voxel[2] * imageSize[1] + voxel[1]) * imageSize[0] + voxel[0]];
+        sum.x += basis * gradient.x;
+        sum.y += basis * gradient.y;
+        if constexpr (is3d) sum.z += basis * gradient.z;
+    }
+
+    __shared__ float3 partial[threads];
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned stride = threads / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride)
+            partial[threadIdx.x] = partial[threadIdx.x] + partial[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float total[3] = { partial[0].x, partial[0].y, partial[0].z };
+        float reoriented[3] = { 0.f, 0.f, 0.f };
+        for (int c = 0; c < dim; ++c) {
+            for (int r = 0; r < dim; ++r)
+                reoriented[c] += reorientation.m[r][c] * total[r];
+            reoriented[c] *= weight;
+        }
+        nodeImageCuda[nodeIndex] = make_float4(reoriented[0], reoriented[1], reoriented[2], 0.f);
     }
 }
 /* *************************************************************** */

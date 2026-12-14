@@ -22,7 +22,6 @@ protected:
     vector<unique_ptr<int[]>> floatingMaskPyramid;
     NiftiImage controlPointGridBw;
     unique_ptr<mat44> affineTransformationBw;
-    T inverseConsistencyWeight;
 
     // Content backwards
     unique_ptr<F3dContent> conBw;
@@ -70,5 +69,4 @@ public:
     virtual bool GetSymmetricStatus() override { return true; }
 
     virtual void SetFloatingMask(NiftiImage) override;
-    virtual void SetInverseConsistencyWeight(T) override;
 };

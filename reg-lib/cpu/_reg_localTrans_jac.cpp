@@ -11,6 +11,8 @@
  */
 
 #include "_reg_localTrans_jac.h"
+#include <type_traits>
+
 
 
 /* *************************************************************** */
@@ -135,18 +137,7 @@ void reg_linear_spline_jacobian3D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarily aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3];
          for(z=0; z<referenceImage->nz; z++)
@@ -351,18 +342,7 @@ void reg_cubic_spline_jacobian2D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarly aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3], basis;
          imageCoord[2]=0;
@@ -743,10 +723,13 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
       } coeffZ;
 #endif // _WINDOWS
 #else
+      struct { DataType f[16]; } tempX, tempY, tempZ;
+      struct { DataType f[64]; } basisX, basisY, basisZ, coeffX, coeffY, coeffZ;
+#endif
       int coord, incr1, incr2;
-      DataType tempX[16], tempY[16], tempZ[16];
-      DataType basisX[64], basisY[64], basisZ[64];
-      DataType coeffX[64], coeffY[64], coeffZ[64];
+#if USE_SSE
+      // The SSE code packs four floats per register, so a double-precision grid takes the scalar code
+      constexpr bool useSse = std::is_same<DataType, float>::value;
 #endif
       DataType gridVoxelSpacing[3]=
       {
@@ -759,18 +742,7 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
       if(useHeaderInformation)
       {
          // The reference image is not necessarly aligned with the grid
-         mat44 transformation;
-         // reference: voxel to mm
-         if(referenceImage->sform_code>0)
-            transformation=referenceImage->sto_xyz;
-         else transformation=referenceImage->qto_xyz;
-         // affine: mm to mm
-         if(splineControlPoint->num_ext>0)
-            transformation=reinterpret_cast<mat44&>(*splineControlPoint->ext_list[0].edata) * transformation;
-         // grid: mm to voxel
-         if(splineControlPoint->sform_code>0)
-            transformation=splineControlPoint->sto_ijk * transformation;
-         else transformation=splineControlPoint->qto_ijk * transformation;
+         const mat44 transformation = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
 
          float imageCoord[3], gridCoord[3], basis;
          for(z=0; z<referenceImage->nz; z++)
@@ -799,6 +771,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   get_BSplineBasisValues<DataType>(basis, zBasis, zFirst);
                   // Compute the 64 basis values and the corresponding derivatives
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   val.f[0]=yBasis[0];
                   val.f[1]=yBasis[1];
                   val.f[2]=yBasis[2];
@@ -836,7 +810,10 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      val.m=_mm_set_ps1(tempZ.f[incr0]);
                      basisZ.m[incr0]=_mm_mul_ps(_xBasis,val.m);
                   }
-#else
+                  }
+                  else
+#endif
+                  {
                   coord=0;
                   for(incr0=0; incr0<4; incr0++)
                   {
@@ -844,18 +821,17 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      {
                         for(incr2=0; incr2<4; incr2++)
                         {
-                           basisX[coord]=zBasis[incr0]*yBasis[incr1]*xFirst[incr2]; // z * y * x'
-                           basisY[coord]=zBasis[incr0]*yFirst[incr1]*xBasis[incr2]; // z * y' * x
-                           basisZ[coord]=zFirst[incr0]*yBasis[incr1]*xBasis[incr2]; // z' * y * x
+                           basisX.f[coord]=zBasis[incr0]*yBasis[incr1]*xFirst[incr2]; // z * y * x'
+                           basisY.f[coord]=zBasis[incr0]*yFirst[incr1]*xBasis[incr2]; // z * y' * x
+                           basisZ.f[coord]=zFirst[incr0]*yBasis[incr1]*xBasis[incr2]; // z' * y * x
                            ++coord;
                         }
                      }
                   }
-#endif
+                  }
                   // Fetch the required coefficients
                   if(oldPre[0]!=pre[0] || oldPre[1]!=pre[1] || oldPre[2]!=pre[2])
                   {
-#ifdef USE_SSE
                      get_GridValues<DataType>(pre[0]-1,
                            pre[1]-1,
                            pre[2]-1,
@@ -869,27 +845,14 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                            false, // no approx
                            false // not disp
                            );
-#else // USE_SSE
-                     get_GridValues<DataType>(pre[0]-1,
-                           pre[1]-1,
-                           pre[2]-1,
-                           splineControlPoint,
-                           coeffPtrX,
-                           coeffPtrY,
-                           coeffPtrZ,
-                           coeffX,
-                           coeffY,
-                           coeffZ,
-                           false, // no approx
-                           false // not disp
-                           );
-#endif // USE_SSE
                      oldPre[0]=pre[0];
                      oldPre[1]=pre[1];
                      oldPre[2]=pre[2];
                   }
                   // Compute the Jacobian matrix
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   tempX_x =  _mm_set_ps1(0);
                   tempX_y =  _mm_set_ps1(0);
                   tempX_z =  _mm_set_ps1(0);
@@ -934,21 +897,24 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   jacobianMatrix.m[2][1] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
                   val.m = tempZ_z;
                   jacobianMatrix.m[2][2] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
-#else
+                  }
+                  else
+#endif
+                  {
                   memset(&jacobianMatrix, 0, sizeof(mat33));
                   for(incr0=0; incr0<64; ++incr0)
                   {
-                     jacobianMatrix.m[0][0] += basisX[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][1] += basisY[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][2] += basisZ[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[1][0] += basisX[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][1] += basisY[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][2] += basisZ[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[2][0] += basisX[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][1] += basisY[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][2] += basisZ[incr0]*coeffZ[incr0];
+                     jacobianMatrix.m[0][0] += basisX.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][1] += basisY.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][2] += basisZ.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[1][0] += basisX.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][1] += basisY.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][2] += basisZ.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[2][0] += basisX.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][1] += basisY.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][2] += basisZ.f[incr0]*coeffZ.f[incr0];
                   }
-#endif
+                  }
                   // reorient the matrix
                   jacobianMatrix=nifti_mat33_mul(reorientation,
                                                  jacobianMatrix);
@@ -976,7 +942,7 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
    tempX, tempY, tempZ, basisX, basisY, basisZ, \
    xBasis, xFirst, yBasis, yFirst, zBasis, zFirst, \
    coeffX, coeffY, coeffZ, incr0, \
-   jacobianMatrix, voxelIndex, \
+   jacobianMatrix, voxelIndex, coord, incr1, \
    tempX_x, tempX_y, tempX_z, tempY_x, tempY_y, tempY_z, tempZ_x, tempZ_y, tempZ_z)
 #else // _USE_SEE
 #pragma omp parallel for default(none) \
@@ -1009,6 +975,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                get_BSplineBasisValues<DataType>(basis, yBasis, yFirst);
 
 #if USE_SSE
+               if constexpr (useSse)
+               {
                val.f[0]=yBasis[0];
                val.f[1]=yBasis[1];
                val.f[2]=yBasis[2];
@@ -1027,19 +995,22 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   val.m=_mm_set_ps1(zFirst[incr0]);
                   tempZ.m[incr0]=_mm_mul_ps(_yBasis,val.m);
                }
-#else
+               }
+               else
+#endif
+               {
                coord=0;
                for(incr0=0; incr0<4; incr0++)
                {
                   for(incr1=0; incr1<4; incr1++)
                   {
-                     tempX[coord]=zBasis[incr0]*yBasis[incr1]; // z * y
-                     tempY[coord]=zBasis[incr0]*yFirst[incr1];// z * y'
-                     tempZ[coord]=zFirst[incr0]*yBasis[incr1]; // z'* y
+                     tempX.f[coord]=zBasis[incr0]*yBasis[incr1]; // z * y
+                     tempY.f[coord]=zBasis[incr0]*yFirst[incr1];// z * y'
+                     tempZ.f[coord]=zFirst[incr0]*yBasis[incr1]; // z'* y
                      coord++;
                   }
                }
-#endif
+               }
                for(x=0; x<referenceImage->nx; x++)
                {
 
@@ -1049,6 +1020,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   get_BSplineBasisValues<DataType>(basis, xBasis, xFirst);
 
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   val.f[0]=xBasis[0];
                   val.f[1]=xBasis[1];
                   val.f[2]=xBasis[2];
@@ -1068,23 +1041,25 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      val.m=_mm_set_ps1(tempZ.f[incr0]);
                      basisZ.m[incr0]=_mm_mul_ps(_xBasis,val.m);
                   }
-#else
+                  }
+                  else
+#endif
+                  {
                   coord=0;
                   for(incr0=0; incr0<16; ++incr0)
                   {
                      for(incr1=0; incr1<4; ++incr1)
                      {
-                        basisX[coord]=tempX[incr0]*xFirst[incr1];   // z * y * x'
-                        basisY[coord]=tempY[incr0]*xBasis[incr1];    // z * y'* x
-                        basisZ[coord]=tempZ[incr0]*xBasis[incr1];    // z'* y * x
+                        basisX.f[coord]=tempX.f[incr0]*xFirst[incr1];   // z * y * x'
+                        basisY.f[coord]=tempY.f[incr0]*xBasis[incr1];    // z * y'* x
+                        basisZ.f[coord]=tempZ.f[incr0]*xBasis[incr1];    // z'* y * x
                         coord++;
                      }
                   }
-#endif
+                  }
 
                   if(oldPre[0]!=pre[0] || oldPre[1]!=pre[1] || oldPre[2]!=pre[2])
                   {
-#ifdef USE_SSE
                      get_GridValues<DataType>(pre[0],
                            pre[1],
                            pre[2],
@@ -1098,26 +1073,13 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                            false, // no approx
                            false // not disp
                            );
-#else // USE_SSE
-                     get_GridValues<DataType>(pre[0],
-                           pre[1],
-                           pre[2],
-                           splineControlPoint,
-                           coeffPtrX,
-                           coeffPtrY,
-                           coeffPtrZ,
-                           coeffX,
-                           coeffY,
-                           coeffZ,
-                           false, // no approx
-                           false // not disp
-                           );
-#endif // USE_SSE
                      oldPre[0]=pre[0];
                      oldPre[1]=pre[1];
                      oldPre[2]=pre[2];
                   }
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   tempX_x =  _mm_set_ps1(0);
                   tempX_y =  _mm_set_ps1(0);
                   tempX_z =  _mm_set_ps1(0);
@@ -1162,21 +1124,24 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   jacobianMatrix.m[2][1] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
                   val.m = tempZ_z;
                   jacobianMatrix.m[2][2] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
-#else
+                  }
+                  else
+#endif
+                  {
                   memset(&jacobianMatrix, 0, sizeof(mat33));
                   for(incr0=0; incr0<64; ++incr0)
                   {
-                     jacobianMatrix.m[0][0] += basisX[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][1] += basisY[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][2] += basisZ[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[1][0] += basisX[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][1] += basisY[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][2] += basisZ[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[2][0] += basisX[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][1] += basisY[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][2] += basisZ[incr0]*coeffZ[incr0];
+                     jacobianMatrix.m[0][0] += basisX.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][1] += basisY.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][2] += basisZ.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[1][0] += basisX.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][1] += basisY.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][2] += basisZ.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[2][0] += basisX.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][1] += basisY.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][2] += basisZ.f[incr0]*coeffZ.f[incr0];
                   }
-#endif
+                  }
                   jacobianMatrix=nifti_mat33_mul(reorientation,
                                                  jacobianMatrix);
                   if(JacobianMatrices!=nullptr)
@@ -1324,22 +1289,18 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
    DataType *gradientImagePtrX = static_cast<DataType *>(gradientImage->data);
    DataType *gradientImagePtrY = &gradientImagePtrX[NiftiImage::calcVoxelNumber(gradientImage, 2)];
 
-   // Matrices to be used to convert the gradient from voxel to mm
+   // Matrix that maps the cofactor term to mm. The determinants are those of M = inv(A)·J, A being the grid
+   // voxel-to-world matrix (reg_cubic_spline_jacobian*), so the derivative of det(M) with respect to a node
+   // position in mm is inv(A)^T·cof(M)·basis
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
-   // Ratio to be used for normalisation
-   size_t jacobianNumber;
-   if(approximation)
-      jacobianNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 2);
-   else jacobianNumber = arraySize;
-   DataType ratio[2] =
-   {
-      referenceImage->dx*weight / ((DataType)jacobianNumber*splineControlPoint->dx),
-      referenceImage->dy*weight / ((DataType)jacobianNumber*splineControlPoint->dy)
-   };
+   // Same normalisation as the value (reg_spline_getJacobianPenaltyTerm): interior nodes when approximating,
+   // reference voxels otherwise, so that this is the gradient of weight × value
+   const DataType ratioValue = static_cast<DataType>(weight) / static_cast<DataType>(arraySize);
+   DataType ratio[2] = { ratioValue, ratioValue };
 
    // Only information at the control point position is considered
    if(approximation)
@@ -1408,7 +1369,6 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
                }// if y
                else coord+=3;
             }// y
-            // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
             gradientImagePtrX[index] += ratio[0] *
                   ( reorientation.m[0][0]*jacobianConstraint[0]
                   + reorientation.m[0][1]*jacobianConstraint[1]);
@@ -1427,8 +1387,40 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
          useHeaderInformation=true;
       if(useHeaderInformation)
       {
-         // The header information is considered
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int y=0; y<splineControlPoint->ny; y++)
+         {
+            for(int x=0; x<splineControlPoint->nx; x++)
+            {
+               const int node[3] = { x, y, 0 };
+               DataType jacobianConstraint[2] = { 0, 0 };
+               std::vector<size_t> voxels;
+               std::vector<DataType> values, firsts;
+               const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, false, voxels, values, firsts);
+               for(size_t k=0; k<voxelCount; ++k)
+               {
+                  const size_t voxelIndex = voxels[k];
+                  const DataType *value = &values[3*k];
+                  const DataType *first = &firsts[3*k];
+                  const double detJac = jacobianDeterminant[voxelIndex];
+                  if(detJac>0)
+                     addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 2.0*log(detJac)/detJac,
+                                                         first[0]*value[1], value[0]*first[1], jacobianConstraint);
+               }
+               const size_t index = (size_t)y*splineControlPoint->nx+x;
+               gradientImagePtrX[index] += ratio[0] *
+                     ( reorientation.m[0][0]*jacobianConstraint[0]
+                     + reorientation.m[0][1]*jacobianConstraint[1]);
+               gradientImagePtrY[index] += ratio[1] *
+                     ( reorientation.m[1][0]*jacobianConstraint[0]
+                     + reorientation.m[1][1]*jacobianConstraint[1]);
+            }
+         }
       } // end if use header information
       else
       {
@@ -1506,7 +1498,6 @@ void reg_spline_jacobianDetGradient2D(nifti_image *splineControlPoint,
                      }// x
                   }// if y
                }// y
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                gradientImagePtrX[index] += ratio[0] *
                      ( reorientation.m[0][0]*jacobianConstraint[0]
                      + reorientation.m[0][1]*jacobianConstraint[1]);
@@ -1554,23 +1545,18 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
    DataType *gradientImagePtrY = &gradientImagePtrX[voxelNumber];
    DataType *gradientImagePtrZ = &gradientImagePtrY[voxelNumber];
 
-   // Matrices to be used to convert the gradient from voxel to mm
+   // Matrix that maps the cofactor term to mm. The determinants are those of M = inv(A)·J, A being the grid
+   // voxel-to-world matrix (reg_cubic_spline_jacobian*), so the derivative of det(M) with respect to a node
+   // position in mm is inv(A)^T·cof(M)·basis
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
-   // Ratio to be used for normalisation
-   size_t jacobianNumber;
-   if(approximation)
-      jacobianNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
-   else jacobianNumber = arraySize;
-   DataType ratio[3] =
-   {
-      referenceImage->dx*weight / ((DataType)jacobianNumber*splineControlPoint->dx),
-      referenceImage->dy*weight / ((DataType)jacobianNumber*splineControlPoint->dy),
-      referenceImage->dz*weight / ((DataType)jacobianNumber*splineControlPoint->dz)
-   };
+   // Same normalisation as the value (reg_spline_getJacobianPenaltyTerm): interior nodes when approximating,
+   // reference voxels otherwise, so that this is the gradient of weight × value
+   const DataType ratioValue = static_cast<DataType>(weight) / static_cast<DataType>(arraySize);
+   DataType ratio[3] = { ratioValue, ratioValue, ratioValue };
 
    // Only information at the control point position is considered
    if(approximation)
@@ -1655,7 +1641,6 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
                   }// if z
                   else coord+=9;
                } // z
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                gradientImagePtrX[index] += ratio[0] *
                      ( reorientation.m[0][0]*jacobianConstraint[0]
                      + reorientation.m[0][1]*jacobianConstraint[1]
@@ -1681,8 +1666,50 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
          useHeaderInformation=true;
       if(useHeaderInformation)
       {
-         // The header information is considered
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int z=0; z<splineControlPoint->nz; z++)
+         {
+            for(int y=0; y<splineControlPoint->ny; y++)
+            {
+               for(int x=0; x<splineControlPoint->nx; x++)
+               {
+                  const int node[3] = { x, y, z };
+                  DataType jacobianConstraint[3] = { 0, 0, 0 };
+                  std::vector<size_t> voxels;
+                  std::vector<DataType> values, firsts;
+                  const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, true, voxels, values, firsts);
+                  for(size_t k=0; k<voxelCount; ++k)
+                  {
+                     const size_t voxelIndex = voxels[k];
+                     const DataType *value = &values[3*k];
+                     const DataType *first = &firsts[3*k];
+                     const double detJac = jacobianDeterminant[voxelIndex];
+                     if(detJac>0)
+                        addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 2.0*log(detJac)/detJac,
+                                                            first[0]*value[1]*value[2], value[0]*first[1]*value[2],
+                                                            value[0]*value[1]*first[2], jacobianConstraint);
+                  }
+                  const size_t index = ((size_t)z*splineControlPoint->ny+y)*splineControlPoint->nx+x;
+                  gradientImagePtrX[index] += ratio[0] *
+                        ( reorientation.m[0][0]*jacobianConstraint[0]
+                        + reorientation.m[0][1]*jacobianConstraint[1]
+                        + reorientation.m[0][2]*jacobianConstraint[2]);
+                  gradientImagePtrY[index] += ratio[1] *
+                        ( reorientation.m[1][0]*jacobianConstraint[0]
+                        + reorientation.m[1][1]*jacobianConstraint[1]
+                        + reorientation.m[1][2]*jacobianConstraint[2]);
+                  gradientImagePtrZ[index] += ratio[2] *
+                        ( reorientation.m[2][0]*jacobianConstraint[0]
+                        + reorientation.m[2][1]*jacobianConstraint[1]
+                        + reorientation.m[2][2]*jacobianConstraint[2]);
+               }
+            }
+         }
       } // end if use header information
       else
       {
@@ -1775,7 +1802,6 @@ void reg_spline_jacobianDetGradient3D(nifti_image *splineControlPoint,
                         }// y
                      }// if z
                   } // z
-                  // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                   gradientImagePtrX[index] += ratio[0] *
                         ( reorientation.m[0][0]*jacobianConstraint[0]
                         + reorientation.m[0][1]*jacobianConstraint[1]
@@ -1909,10 +1935,12 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
       return penaltyTerm/(double)(jacobianNumber);
    }
 
+   // Same voxel-to-mm mapping as the gradient (reg_spline_jacobianDetGradient*), so that the correction
+   // follows the steepest increase of the determinants with respect to the node positions in mm
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
    const size_t nodeNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
    DataType *controlPointPtrX = static_cast<DataType *>(splineControlPoint->data);
@@ -2011,8 +2039,48 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
 
       if(useHeaderInformation)
       {
-         // The grid and reference image are not aligned
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int y=0; y<splineControlPoint->ny; y++)
+         {
+            for(int x=0; x<splineControlPoint->nx; x++)
+            {
+               const int node[3] = { x, y, 0 };
+               DataType correction[2] = { 0, 0 };
+               bool touchesFold = false;
+               std::vector<size_t> voxels;
+               std::vector<DataType> values, firsts;
+               const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, false, voxels, values, firsts);
+               for(size_t k=0; k<voxelCount; ++k)
+               {
+                  const size_t voxelIndex = voxels[k];
+                  const DataType *value = &values[3*k];
+                  const DataType *first = &firsts[3*k];
+                  if(jacobianDeterminant[voxelIndex]<=0)
+                  {
+                     touchesFold = true;
+                     addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 1.0,
+                                                         first[0]*value[1], value[0]*first[1], correction);
+                  }
+               }
+               if(!touchesFold) continue;
+               const DataType step[2] = {
+                  reorientation.m[0][0]*correction[0] + reorientation.m[0][1]*correction[1],
+                  reorientation.m[1][0]*correction[0] + reorientation.m[1][1]*correction[1]
+               };
+               const DataType stepNorm = (DataType)(5.0 * sqrt(step[0]*step[0] + step[1]*step[1]));
+               if(stepNorm>0)
+               {
+                  const size_t index = (size_t)y*splineControlPoint->nx+x;
+                  controlPointPtrX[index] += step[0]/stepNorm;
+                  controlPointPtrY[index] += step[1]/stepNorm;
+               }
+            }
+         }
       }
       else
       {
@@ -2037,14 +2105,15 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
                foldingCorrection[0]=foldingCorrection[1]=0;
                correctFolding=false;
 
-               // Loop over all the control points in the surrounding area
-
-               for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Floor<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+               // Loop over the voxels the node influences, i.e. those whose first node lies in [y-3, y],
+               // so pixel/spacing in [y-3, y+1). The spacing need not be a whole number of voxels,
+               // hence the Ceil on both bounds
+               for(pixelY=Ceil<int>(static_cast<DataType>(y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>(static_cast<DataType>(y+1)*gridVoxelSpacing[1]); pixelY++)
                {
                   if(pixelY>-1 && pixelY<referenceImage->ny)
                   {
 
-                     for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Floor<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                     for(pixelX=Ceil<int>(static_cast<DataType>(x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>(static_cast<DataType>(x+1)*gridVoxelSpacing[0]); pixelX++)
                      {
                         if(pixelX>-1 && pixelX<referenceImage->nx)
                         {
@@ -2079,7 +2148,6 @@ double reg_spline_correctFolding2D(nifti_image *splineControlPoint,
                      }// x
                   }// if y
                }// y
-               // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                if(correctFolding)
                {
                   gradient[0] = reorientation.m[0][0]*foldingCorrection[0]
@@ -2154,10 +2222,12 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
       return penaltyTerm/(double)(jacobianNumber);
    }
 
+   // Same voxel-to-mm mapping as the gradient (reg_spline_jacobianDetGradient*), so that the correction
+   // follows the steepest increase of the determinants with respect to the node positions in mm
    mat33 jacobianMatrix, reorientation;
    if(splineControlPoint->sform_code>0)
-      reorientation = Mat44ToMat33(&splineControlPoint->sto_xyz);
-   else reorientation = Mat44ToMat33(&splineControlPoint->qto_xyz);
+      reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->sto_ijk));
+   else reorientation = Mat33Trans(Mat44ToMat33(&splineControlPoint->qto_ijk));
 
    const size_t nodeNumber = NiftiImage::calcVoxelNumber(splineControlPoint, 3);
    DataType *controlPointPtrX = static_cast<DataType *>(splineControlPoint->data);
@@ -2277,8 +2347,54 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
 
       if(useHeaderInformation)
       {
-         // The grid and reference image are not aligned
-         NR_FATAL_ERROR("Not implemented yet");
+         // The grid is not aligned with the reference image, e.g. it carries an affine extension
+         const mat44 voxelToGrid = reg_spline_getReferenceVoxelToGridMatrix(splineControlPoint, referenceImage);
+         const mat44 gridToVoxel = nifti_mat44_inverse(voxelToGrid);
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
+         for(int z=0; z<splineControlPoint->nz; z++)
+         {
+            for(int y=0; y<splineControlPoint->ny; y++)
+            {
+               for(int x=0; x<splineControlPoint->nx; x++)
+               {
+                  const int node[3] = { x, y, z };
+                  DataType correction[3] = { 0, 0, 0 };
+                  bool touchesFold = false;
+                  std::vector<size_t> voxels;
+                  std::vector<DataType> values, firsts;
+                  const size_t voxelCount = reg_spline_getVoxelsOfNode<DataType>(referenceImage, voxelToGrid, gridToVoxel, node, true, voxels, values, firsts);
+                  for(size_t k=0; k<voxelCount; ++k)
+                  {
+                     const size_t voxelIndex = voxels[k];
+                     const DataType *value = &values[3*k];
+                     const DataType *first = &firsts[3*k];
+                     if(jacobianDeterminant[voxelIndex]<=0)
+                     {
+                        touchesFold = true;
+                        addJacobianGradientValues<DataType>(jacobianMatrices[voxelIndex], 1.0,
+                                                            first[0]*value[1]*value[2], value[0]*first[1]*value[2],
+                                                            value[0]*value[1]*first[2], correction);
+                     }
+                  }
+                  if(!touchesFold) continue;
+                  const DataType step[3] = {
+                     reorientation.m[0][0]*correction[0] + reorientation.m[0][1]*correction[1] + reorientation.m[0][2]*correction[2],
+                     reorientation.m[1][0]*correction[0] + reorientation.m[1][1]*correction[1] + reorientation.m[1][2]*correction[2],
+                     reorientation.m[2][0]*correction[0] + reorientation.m[2][1]*correction[1] + reorientation.m[2][2]*correction[2]
+                  };
+                  const DataType stepNorm = (DataType)(5.0 * sqrt(step[0]*step[0] + step[1]*step[1] + step[2]*step[2]));
+                  if(stepNorm>0)
+                  {
+                     const size_t index = ((size_t)z*splineControlPoint->ny+y)*splineControlPoint->nx+x;
+                     controlPointPtrX[index] += step[0]/stepNorm;
+                     controlPointPtrY[index] += step[1]/stepNorm;
+                     controlPointPtrZ[index] += step[2]/stepNorm;
+                  }
+               }
+            }
+         }
       }
       else
       {
@@ -2306,18 +2422,20 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
                   foldingCorrection[0]=foldingCorrection[1]=foldingCorrection[2]=0;
                   correctFolding=false;
 
-                  // Loop over all the control points in the surrounding area
-                  for(pixelZ=Ceil<int>((z-3)*gridVoxelSpacing[2]); pixelZ<Floor<int>((z+1)*gridVoxelSpacing[2]); pixelZ++)
+                  // Loop over the voxels the node influences, i.e. those whose first node lies in [z-3, z],
+                  // so pixel/spacing in [z-3, z+1). The spacing need not be a whole number of voxels,
+                  // hence the Ceil on both bounds
+                  for(pixelZ=Ceil<int>(static_cast<DataType>(z-3)*gridVoxelSpacing[2]); pixelZ<Ceil<int>(static_cast<DataType>(z+1)*gridVoxelSpacing[2]); pixelZ++)
                   {
                      if(pixelZ>-1 && pixelZ<referenceImage->nz)
                      {
 
-                        for(pixelY=Ceil<int>((y-3)*gridVoxelSpacing[1]); pixelY<Floor<int>((y+1)*gridVoxelSpacing[1]); pixelY++)
+                        for(pixelY=Ceil<int>(static_cast<DataType>(y-3)*gridVoxelSpacing[1]); pixelY<Ceil<int>(static_cast<DataType>(y+1)*gridVoxelSpacing[1]); pixelY++)
                         {
                            if(pixelY>-1 && pixelY<referenceImage->ny)
                            {
 
-                              for(pixelX=Ceil<int>((x-3)*gridVoxelSpacing[0]); pixelX<Floor<int>((x+1)*gridVoxelSpacing[0]); pixelX++)
+                              for(pixelX=Ceil<int>(static_cast<DataType>(x-3)*gridVoxelSpacing[0]); pixelX<Ceil<int>(static_cast<DataType>(x+1)*gridVoxelSpacing[0]); pixelX++)
                               {
                                  if(pixelX>-1 && pixelX<referenceImage->nx)
                                  {
@@ -2360,7 +2478,6 @@ double reg_spline_correctFolding3D(nifti_image *splineControlPoint,
                         }// y
                      }// if z
                   } // z
-                  // (Marc) I removed the normalisation by the voxel number as each gradient has to be normalised in the same way (NMI, BE, JAC)
                   if(correctFolding)
                   {
                      gradient[0] = reorientation.m[0][0]*foldingCorrection[0]
@@ -3012,6 +3129,11 @@ int reg_spline_GetJacobianMatFromVelocityGrid(mat33* jacobianMatrices,
    flowFieldImage->nu=flowFieldImage->dim[5]=referenceImage->nz>1?3:2;
    flowFieldImage->nvox = NiftiImage::calcVoxelNumber(flowFieldImage, flowFieldImage->ndim);
    flowFieldImage->data=malloc(flowFieldImage->nvox*flowFieldImage->nbyper);
+   // The grid's extensions hold the affine split around the exponentiation: the first is removed from
+   // the flow field before the squaring steps and the second composed after them. The header copy
+   // above has none, so without them the affine would be exponentiated with the velocity
+   if(velocityGridImage->num_ext>0)
+      nifti_copy_extensions(flowFieldImage, velocityGridImage);
 
    // The velocity grid image is first converted into a flow field
    reg_spline_getFlowFieldFromVelocityGrid(velocityGridImage,
@@ -3066,6 +3188,11 @@ int reg_spline_GetJacobianDetFromVelocityGrid(nifti_image* jacobianDetImage,
    flowFieldImage->nu=flowFieldImage->dim[5]=jacobianDetImage->nz>1?3:2;
    flowFieldImage->nvox = NiftiImage::calcVoxelNumber(flowFieldImage, flowFieldImage->ndim);
    flowFieldImage->data=malloc(flowFieldImage->nvox*flowFieldImage->nbyper);
+   // The grid's extensions hold the affine split around the exponentiation: the first is removed from
+   // the flow field before the squaring steps and the second composed after them. The header copy
+   // above has none, so without them the affine would be exponentiated with the velocity
+   if(velocityGridImage->num_ext>0)
+      nifti_copy_extensions(flowFieldImage, velocityGridImage);
 
    // The velocity grid image is first converted into a flow field
    reg_spline_getFlowFieldFromVelocityGrid(velocityGridImage,

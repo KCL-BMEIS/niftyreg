@@ -267,6 +267,18 @@ void CudaCompute::VoxelCentricToNodeCentric(float weight) {
 /* *************************************************************** */
 void CudaCompute::ConvolveVoxelBasedMeasureGradient(float weight) {
     CudaDefContent& con = dynamic_cast<CudaDefContent&>(this->con);
+    // Convolving with the grid's B-spline kernel then sampling at the nodes gives each node its B-spline
+    // sum only when the grid is aligned with the reference image. A grid with an affine extension is not,
+    // so the sums are taken over the voxels directly, as on the CPU
+    CudaF3dContent *f3dCon = dynamic_cast<CudaF3dContent*>(&this->con);
+    if (f3dCon && f3dCon->F3dContent::GetTransformationGradient()->num_ext > 0) {
+        const NiftiImage& transGrad = f3dCon->F3dContent::GetTransformationGradient();
+        auto convert = transGrad->nz > 1 ? Cuda::VoxelCentricToNodeCentricUnaligned<true> :
+                                           Cuda::VoxelCentricToNodeCentricUnaligned<false>;
+        convert(transGrad, f3dCon->F3dContent::GetVoxelBasedMeasureGradient(), f3dCon->GetTransformationGradientCuda(),
+                f3dCon->GetVoxelBasedMeasureGradientCuda(), weight, Content::GetIJKMatrix(*f3dCon->Content::GetFloating()));
+        return;
+    }
     ConvolveImage(con.DefContent::GetVoxelBasedMeasureGradient(), con.GetVoxelBasedMeasureGradientCuda());
     // The node-based NMI gradient is extracted from the voxel-based gradient
     VoxelCentricToNodeCentric(weight);

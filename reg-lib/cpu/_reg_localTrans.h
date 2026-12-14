@@ -18,6 +18,7 @@
 
 #include "_reg_globalTrans.h"
 #include "_reg_splineBasis.h"
+#include <vector>
 
 /* *************************************************************** */
 /* ****              CUBIC SPLINE BASED FUNCTIONS             **** */
@@ -76,7 +77,11 @@ void reg_spline_getDeformationField(nifti_image *controlPointGridImage,
                                     bool forceNoLut = false);
 /* *************************************************************** */
 /** @brief Upsample an image from voxel space to node space using
- * millimetre correspondences.
+ * millimetre correspondences, for a grid aligned with the voxel image: each
+ * node takes the value of the voxel image at its position, after the voxel
+ * image has been convolved with the grid's B-spline kernel. A grid with an
+ * affine extension is not aligned with the voxel image and is refused: use
+ * reg_voxelCentricToNodeCentricUnaligned on the unconvolved image instead.
  * @param nodeImage This image is a coarse representation of the
  * transformation (typically a grid of control point). This image
  * values are going to be updated
@@ -92,6 +97,55 @@ void reg_voxelCentricToNodeCentric(nifti_image *nodeImage,
                                    float weight,
                                    bool update,
                                    const mat44 *voxelToMillimetre = nullptr);
+/* *************************************************************** */
+/** @brief Gradient with respect to the control points of a grid with an
+ * affine extension, from the voxel-based gradient (not convolved). Such a
+ * grid deforms a voxel x into ext[1] * S(ext[0] * x), S being the spline, so
+ * the gradient of control point n is ext[1]^T times the sum over the voxels
+ * of its B-spline basis value at the voxel's grid position times the
+ * voxel-based gradient, reoriented from voxel to millimetre.
+ * @param nodeImage Control point grid gradient, overwritten
+ * @param voxelImage Voxel-based gradient, on the reference image grid
+ * @param weight Factor applied to the gradient
+ * @param voxelToMillimetre Matrix the voxel-based gradient is expressed in
+ * (the floating image's world-to-voxel matrix); identity if nullptr
+ */
+void reg_voxelCentricToNodeCentricUnaligned(nifti_image *nodeImage,
+                                            nifti_image *voxelImage,
+                                            float weight,
+                                            const mat44 *voxelToMillimetre = nullptr);
+/* *************************************************************** */
+/** @brief Matrix from the reference image voxel indices to the grid voxel indices, through the world
+ * and through the grid's first affine extension when it has one. Grids from velocity
+ * registrations initialised with an affine carry the affine split in two halves around the spline, so
+ * that such a grid is not aligned with the reference image even when their headers agree.
+ * @param controlPointGridImage Control point grid
+ * @param referenceImage Image whose voxels are mapped into the grid
+ */
+mat44 reg_spline_getReferenceVoxelToGridMatrix(const nifti_image *controlPointGridImage,
+                                               const nifti_image *referenceImage);
+/* *************************************************************** */
+/** @brief Reference voxels within the support of the control point node, on a grid that is not
+ * necessarily aligned with the reference image, with that control point's cubic B-spline basis values
+ * and derivatives at each of them: for the k-th voxel, voxelIndices[k] is its index, and values[3k+a]
+ * and firsts[3k+a] the basis value and derivative along grid axis a (values[3k+2] = 1 and
+ * firsts[3k+2] = 0 in 2D). The vectors are overwritten.
+ * A voxel at grid position u (voxelToGrid, from reg_spline_getReferenceVoxelToGridMatrix) depends on the
+ * control points floor(u)-1 .. floor(u)+2 along each axis, so the voxels to visit are those mapped into
+ * [node-2, node+2): the bounding box of that region in the reference image is scanned and each voxel is
+ * checked. The positions are computed in single precision, as in reg_cubic_spline_jacobian2D/3D, so that
+ * each voxel is matched with the same control points as there.
+ * @return The number of voxels
+ */
+template<class DataType>
+size_t reg_spline_getVoxelsOfNode(const nifti_image *referenceImage,
+                                  const mat44& voxelToGrid,
+                                  const mat44& gridToVoxel,
+                                  const int node[3],
+                                  const bool is3d,
+                                  std::vector<size_t>& voxelIndices,
+                                  std::vector<DataType>& values,
+                                  std::vector<DataType>& firsts);
 /* *************************************************************** */
 /** @brief Refine a grid of control points
  * @param referenceImage Image that defined the space of the reference

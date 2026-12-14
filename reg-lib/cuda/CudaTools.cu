@@ -31,18 +31,17 @@ void VoxelCentricToNodeCentric(const nifti_image *nodeImage,
     auto voxelImageTexturePtr = Cuda::CreateTextureObject(voxelImageCuda, voxelNumber, cudaChannelFormatKindFloat, 4);
     auto voxelImageTexture = *voxelImageTexturePtr;
 
+    // The convolved voxel image is sampled at each node, which is only the B-spline sum of the node when
+    // the grid and the voxel image are aligned
+    if (nodeImage->num_ext > 0)
+        NR_FATAL_ERROR("The grid carries an affine extension: use VoxelCentricToNodeCentricUnaligned");
+
     // The transformation between the image and the grid
     mat44 transformation;
     // Voxel to millimetre in the grid image
     if (nodeImage->sform_code > 0)
         transformation = nodeImage->sto_xyz;
     else transformation = nodeImage->qto_xyz;
-    // Affine transformation between the grid and the reference image
-    if (nodeImage->num_ext > 0 && nodeImage->ext_list[0].edata) {
-        mat44 temp = *(reinterpret_cast<mat44*>(nodeImage->ext_list[0].edata));
-        temp = nifti_mat44_inverse(temp);
-        transformation = temp * transformation;
-    }
     // Millimetre to voxel in the reference image
     transformation = (voxelImage->sform_code > 0 ? voxelImage->sto_ijk : voxelImage->qto_ijk) * transformation;
 
@@ -50,14 +49,9 @@ void VoxelCentricToNodeCentric(const nifti_image *nodeImage,
     // Voxel to millimetre contains the orientation of the image that is used
     // to compute the spatial gradient (floating image)
     mat33 reorientation;
-    if (voxelToMillimetre) {
+    if (voxelToMillimetre)
         reorientation = Mat44ToMat33(voxelToMillimetre);
-        if (nodeImage->num_ext > 0 && nodeImage->ext_list[0].edata) {
-            mat33 temp = Mat44ToMat33(reinterpret_cast<mat44*>(nodeImage->ext_list[0].edata));
-            temp = nifti_mat33_inverse(temp);
-            reorientation = nifti_mat33_mul(temp, reorientation);
-        }
-    } else Mat33Eye(&reorientation);
+    else Mat33Eye(&reorientation);
     // The information has to be weighted
     float ratio[3] = { nodeImage->dx, nodeImage->dy, nodeImage->dz };
     for (int i = 0; i < (is3d ? 3 : 2); ++i) {

@@ -1,5 +1,17 @@
 name: Tests
-on: [push, pull_request]
+on:
+  # Pushes to master give the post-merge results; pull requests are tested on their merge
+  # with master, including PRs from forks. Feature branches are therefore not tested twice per push;
+  # a branch without a PR can still be run by hand
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  # A newer commit on the same PR supersedes the run still in progress. Every other run has a group
+  # of its own, so that no merged commit loses its results
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ${{ matrix.os }}

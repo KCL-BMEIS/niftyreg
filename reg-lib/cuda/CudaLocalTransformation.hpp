@@ -51,6 +51,16 @@ void GetJacobianPenaltyTermGradient(const nifti_image *referenceImage,
                                     const float jacobianWeight,
                                     const bool approx);
 /* *************************************************************** */
+// Gradient of the control points of a grid with an affine extension from the voxel-based gradient (not
+// convolved), as reg_voxelCentricToNodeCentricUnaligned on the CPU
+template<bool is3d>
+void VoxelCentricToNodeCentricUnaligned(const nifti_image *nodeImage,
+                                        const nifti_image *voxelImage,
+                                        float4 *nodeImageCuda,
+                                        const float4 *voxelImageCuda,
+                                        const float weight,
+                                        const mat44 *voxelToMillimetre);
+/* *************************************************************** */
 double CorrectFolding(const nifti_image *referenceImage,
                       const nifti_image *controlPointImage,
                       float4 *controlPointImageCuda,

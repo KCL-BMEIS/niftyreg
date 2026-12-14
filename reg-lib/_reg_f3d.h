@@ -80,5 +80,4 @@ public:
     // F3D2 specific options
     virtual NiftiImage GetBackwardControlPointPositionImage() { return {}; }
     virtual void SetFloatingMask(NiftiImage) {}
-    virtual void SetInverseConsistencyWeight(T) {}
 };
