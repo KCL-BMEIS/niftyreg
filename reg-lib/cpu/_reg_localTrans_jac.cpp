@@ -11,6 +11,7 @@
  */
 
 #include "_reg_localTrans_jac.h"
+#include <type_traits>
 
 
 /* *************************************************************** */
@@ -743,10 +744,13 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
       } coeffZ;
 #endif // _WINDOWS
 #else
+      struct { DataType f[16]; } tempX, tempY, tempZ;
+      struct { DataType f[64]; } basisX, basisY, basisZ, coeffX, coeffY, coeffZ;
+#endif
       int coord, incr1, incr2;
-      DataType tempX[16], tempY[16], tempZ[16];
-      DataType basisX[64], basisY[64], basisZ[64];
-      DataType coeffX[64], coeffY[64], coeffZ[64];
+#if USE_SSE
+      // The SSE code packs four floats per register, so a double-precision grid takes the scalar code
+      constexpr bool useSse = std::is_same<DataType, float>::value;
 #endif
       DataType gridVoxelSpacing[3]=
       {
@@ -799,6 +803,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   get_BSplineBasisValues<DataType>(basis, zBasis, zFirst);
                   // Compute the 64 basis values and the corresponding derivatives
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   val.f[0]=yBasis[0];
                   val.f[1]=yBasis[1];
                   val.f[2]=yBasis[2];
@@ -836,7 +842,10 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      val.m=_mm_set_ps1(tempZ.f[incr0]);
                      basisZ.m[incr0]=_mm_mul_ps(_xBasis,val.m);
                   }
-#else
+                  }
+                  else
+#endif
+                  {
                   coord=0;
                   for(incr0=0; incr0<4; incr0++)
                   {
@@ -844,18 +853,17 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      {
                         for(incr2=0; incr2<4; incr2++)
                         {
-                           basisX[coord]=zBasis[incr0]*yBasis[incr1]*xFirst[incr2]; // z * y * x'
-                           basisY[coord]=zBasis[incr0]*yFirst[incr1]*xBasis[incr2]; // z * y' * x
-                           basisZ[coord]=zFirst[incr0]*yBasis[incr1]*xBasis[incr2]; // z' * y * x
+                           basisX.f[coord]=zBasis[incr0]*yBasis[incr1]*xFirst[incr2]; // z * y * x'
+                           basisY.f[coord]=zBasis[incr0]*yFirst[incr1]*xBasis[incr2]; // z * y' * x
+                           basisZ.f[coord]=zFirst[incr0]*yBasis[incr1]*xBasis[incr2]; // z' * y * x
                            ++coord;
                         }
                      }
                   }
-#endif
+                  }
                   // Fetch the required coefficients
                   if(oldPre[0]!=pre[0] || oldPre[1]!=pre[1] || oldPre[2]!=pre[2])
                   {
-#ifdef USE_SSE
                      get_GridValues<DataType>(pre[0]-1,
                            pre[1]-1,
                            pre[2]-1,
@@ -869,27 +877,14 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                            false, // no approx
                            false // not disp
                            );
-#else // USE_SSE
-                     get_GridValues<DataType>(pre[0]-1,
-                           pre[1]-1,
-                           pre[2]-1,
-                           splineControlPoint,
-                           coeffPtrX,
-                           coeffPtrY,
-                           coeffPtrZ,
-                           coeffX,
-                           coeffY,
-                           coeffZ,
-                           false, // no approx
-                           false // not disp
-                           );
-#endif // USE_SSE
                      oldPre[0]=pre[0];
                      oldPre[1]=pre[1];
                      oldPre[2]=pre[2];
                   }
                   // Compute the Jacobian matrix
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   tempX_x =  _mm_set_ps1(0);
                   tempX_y =  _mm_set_ps1(0);
                   tempX_z =  _mm_set_ps1(0);
@@ -934,21 +929,24 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   jacobianMatrix.m[2][1] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
                   val.m = tempZ_z;
                   jacobianMatrix.m[2][2] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
-#else
+                  }
+                  else
+#endif
+                  {
                   memset(&jacobianMatrix, 0, sizeof(mat33));
                   for(incr0=0; incr0<64; ++incr0)
                   {
-                     jacobianMatrix.m[0][0] += basisX[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][1] += basisY[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][2] += basisZ[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[1][0] += basisX[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][1] += basisY[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][2] += basisZ[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[2][0] += basisX[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][1] += basisY[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][2] += basisZ[incr0]*coeffZ[incr0];
+                     jacobianMatrix.m[0][0] += basisX.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][1] += basisY.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][2] += basisZ.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[1][0] += basisX.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][1] += basisY.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][2] += basisZ.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[2][0] += basisX.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][1] += basisY.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][2] += basisZ.f[incr0]*coeffZ.f[incr0];
                   }
-#endif
+                  }
                   // reorient the matrix
                   jacobianMatrix=nifti_mat33_mul(reorientation,
                                                  jacobianMatrix);
@@ -976,7 +974,7 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
    tempX, tempY, tempZ, basisX, basisY, basisZ, \
    xBasis, xFirst, yBasis, yFirst, zBasis, zFirst, \
    coeffX, coeffY, coeffZ, incr0, \
-   jacobianMatrix, voxelIndex, \
+   jacobianMatrix, voxelIndex, coord, incr1, \
    tempX_x, tempX_y, tempX_z, tempY_x, tempY_y, tempY_z, tempZ_x, tempZ_y, tempZ_z)
 #else // _USE_SEE
 #pragma omp parallel for default(none) \
@@ -1009,6 +1007,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                get_BSplineBasisValues<DataType>(basis, yBasis, yFirst);
 
 #if USE_SSE
+               if constexpr (useSse)
+               {
                val.f[0]=yBasis[0];
                val.f[1]=yBasis[1];
                val.f[2]=yBasis[2];
@@ -1027,19 +1027,22 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   val.m=_mm_set_ps1(zFirst[incr0]);
                   tempZ.m[incr0]=_mm_mul_ps(_yBasis,val.m);
                }
-#else
+               }
+               else
+#endif
+               {
                coord=0;
                for(incr0=0; incr0<4; incr0++)
                {
                   for(incr1=0; incr1<4; incr1++)
                   {
-                     tempX[coord]=zBasis[incr0]*yBasis[incr1]; // z * y
-                     tempY[coord]=zBasis[incr0]*yFirst[incr1];// z * y'
-                     tempZ[coord]=zFirst[incr0]*yBasis[incr1]; // z'* y
+                     tempX.f[coord]=zBasis[incr0]*yBasis[incr1]; // z * y
+                     tempY.f[coord]=zBasis[incr0]*yFirst[incr1];// z * y'
+                     tempZ.f[coord]=zFirst[incr0]*yBasis[incr1]; // z'* y
                      coord++;
                   }
                }
-#endif
+               }
                for(x=0; x<referenceImage->nx; x++)
                {
 
@@ -1049,6 +1052,8 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   get_BSplineBasisValues<DataType>(basis, xBasis, xFirst);
 
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   val.f[0]=xBasis[0];
                   val.f[1]=xBasis[1];
                   val.f[2]=xBasis[2];
@@ -1068,23 +1073,25 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                      val.m=_mm_set_ps1(tempZ.f[incr0]);
                      basisZ.m[incr0]=_mm_mul_ps(_xBasis,val.m);
                   }
-#else
+                  }
+                  else
+#endif
+                  {
                   coord=0;
                   for(incr0=0; incr0<16; ++incr0)
                   {
                      for(incr1=0; incr1<4; ++incr1)
                      {
-                        basisX[coord]=tempX[incr0]*xFirst[incr1];   // z * y * x'
-                        basisY[coord]=tempY[incr0]*xBasis[incr1];    // z * y'* x
-                        basisZ[coord]=tempZ[incr0]*xBasis[incr1];    // z'* y * x
+                        basisX.f[coord]=tempX.f[incr0]*xFirst[incr1];   // z * y * x'
+                        basisY.f[coord]=tempY.f[incr0]*xBasis[incr1];    // z * y'* x
+                        basisZ.f[coord]=tempZ.f[incr0]*xBasis[incr1];    // z'* y * x
                         coord++;
                      }
                   }
-#endif
+                  }
 
                   if(oldPre[0]!=pre[0] || oldPre[1]!=pre[1] || oldPre[2]!=pre[2])
                   {
-#ifdef USE_SSE
                      get_GridValues<DataType>(pre[0],
                            pre[1],
                            pre[2],
@@ -1098,26 +1105,13 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                            false, // no approx
                            false // not disp
                            );
-#else // USE_SSE
-                     get_GridValues<DataType>(pre[0],
-                           pre[1],
-                           pre[2],
-                           splineControlPoint,
-                           coeffPtrX,
-                           coeffPtrY,
-                           coeffPtrZ,
-                           coeffX,
-                           coeffY,
-                           coeffZ,
-                           false, // no approx
-                           false // not disp
-                           );
-#endif // USE_SSE
                      oldPre[0]=pre[0];
                      oldPre[1]=pre[1];
                      oldPre[2]=pre[2];
                   }
 #if USE_SSE
+                  if constexpr (useSse)
+                  {
                   tempX_x =  _mm_set_ps1(0);
                   tempX_y =  _mm_set_ps1(0);
                   tempX_z =  _mm_set_ps1(0);
@@ -1162,21 +1156,24 @@ void reg_cubic_spline_jacobian3D(nifti_image *splineControlPoint,
                   jacobianMatrix.m[2][1] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
                   val.m = tempZ_z;
                   jacobianMatrix.m[2][2] = val.f[0]+val.f[1]+val.f[2]+val.f[3];
-#else
+                  }
+                  else
+#endif
+                  {
                   memset(&jacobianMatrix, 0, sizeof(mat33));
                   for(incr0=0; incr0<64; ++incr0)
                   {
-                     jacobianMatrix.m[0][0] += basisX[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][1] += basisY[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[0][2] += basisZ[incr0]*coeffX[incr0];
-                     jacobianMatrix.m[1][0] += basisX[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][1] += basisY[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[1][2] += basisZ[incr0]*coeffY[incr0];
-                     jacobianMatrix.m[2][0] += basisX[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][1] += basisY[incr0]*coeffZ[incr0];
-                     jacobianMatrix.m[2][2] += basisZ[incr0]*coeffZ[incr0];
+                     jacobianMatrix.m[0][0] += basisX.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][1] += basisY.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[0][2] += basisZ.f[incr0]*coeffX.f[incr0];
+                     jacobianMatrix.m[1][0] += basisX.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][1] += basisY.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[1][2] += basisZ.f[incr0]*coeffY.f[incr0];
+                     jacobianMatrix.m[2][0] += basisX.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][1] += basisY.f[incr0]*coeffZ.f[incr0];
+                     jacobianMatrix.m[2][2] += basisZ.f[incr0]*coeffZ.f[incr0];
                   }
-#endif
+                  }
                   jacobianMatrix=nifti_mat33_mul(reorientation,
                                                  jacobianMatrix);
                   if(JacobianMatrices!=nullptr)
