@@ -94,6 +94,25 @@ void setSform(NiftiImage& img, const mat44& m) {
     img->qform_code = 0;
 }
 
+// Install an arbitrary voxel-to-world matrix as the qform only (sform_code 0), so that code reading
+// sto_* when sform_code > 0 falls back to qto_*. The matrix must be a rotation, possibly with a flip,
+// times the voxel sizes: the quaternion representation holds nothing else. The voxel sizes are taken
+// from the matrix
+void setQform(NiftiImage& img, const mat44& m) {
+    float qb, qc, qd, qx, qy, qz, dx, dy, dz, qfac;
+    nifti_mat44_to_quatern(m, &qb, &qc, &qd, &qx, &qy, &qz, &dx, &dy, &dz, &qfac);
+    img->quatern_b = qb; img->quatern_c = qc; img->quatern_d = qd;
+    img->qoffset_x = qx; img->qoffset_y = qy; img->qoffset_z = qz;
+    img->qfac = qfac;
+    img->dx = img->pixdim[1] = dx;
+    img->dy = img->pixdim[2] = dy;
+    img->dz = img->pixdim[3] = dz;
+    img->qto_xyz = nifti_quatern_to_mat44(qb, qc, qd, qx, qy, qz, dx, dy, dz, qfac);
+    img->qto_ijk = nifti_mat44_inverse(img->qto_xyz);
+    img->qform_code = 1;
+    img->sform_code = 0;
+}
+
 // Install an anisotropic sform with a shifted origin, i.e. what a real acquisition and every
 // downsampled pyramid level look like. An identity sform puts every interpolation weight on an exact
 // binary fraction, where float and double arithmetic cannot disagree and the order of a sum does not

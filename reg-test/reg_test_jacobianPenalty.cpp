@@ -12,6 +12,8 @@
     grid inv(A)^T, inv(A) and A differ by a scale only, so the grids here also include anisotropic voxels,
     alone and combined with a rotation and an x flip, where they also differ in direction. The CPU vs CUDA
     test (reg_test_regr_jacobianPenalty) cannot tell them apart if both platforms use the same matrix.
+    The last geometry stores its orientation in the qform only, as the library reads the qform when the
+    grid has no sform.
 
     The folding correction moves every control point that influences a negative or zero determinant along
     the steepest increase of the sum of those determinants. Its direction is checked against central finite
@@ -19,11 +21,12 @@
 */
 
 namespace {
-struct Geometry { const char *name; float angle; bool anisotropic, flip; };
+struct Geometry { const char *name; float angle; bool anisotropic, flip, qformOnly; };
 constexpr Geometry Geometries[] = {
-    { "isotropic", 0.f, false, false },
-    { "anisotropic", 0.f, true, false },
-    { "anisotropic oblique flipped", 0.3f, true, true },
+    { "isotropic", 0.f, false, false, false },
+    { "anisotropic", 0.f, true, false, false },
+    { "anisotropic oblique flipped", 0.3f, true, true, false },
+    { "anisotropic oblique flipped qform", 0.3f, true, true, true },
 };
 
 NiftiImage MakeReference(const int dim, const Geometry& geometry) {
@@ -37,10 +40,14 @@ NiftiImage MakeReference(const int dim, const Geometry& geometry) {
     sform.m[1][0] = s * dx;     sform.m[1][1] = c * dy;
     if (dim == 3) sform.m[2][2] = dz;
     sform.m[0][3] = 3.f; sform.m[1][3] = -2.f;
-    setSform(reference, sform);
-    reference->dx = reference->pixdim[1] = dx;
-    reference->dy = reference->pixdim[2] = dy;
-    reference->dz = reference->pixdim[3] = dim == 3 ? dz : 1.f;
+    if (geometry.qformOnly) {
+        setQform(reference, sform);
+    } else {
+        setSform(reference, sform);
+        reference->dx = reference->pixdim[1] = dx;
+        reference->dy = reference->pixdim[2] = dy;
+        reference->dz = reference->pixdim[3] = dim == 3 ? dz : 1.f;
+    }
     return reference;
 }
 } // namespace

@@ -8,11 +8,11 @@
  *  the folding correction map the cofactor term to mm through inv(A)^T. Each platform builds these
  *  matrices from the header itself, and a grid with unit spacing and an identity orientation makes
  *  A, inv(A) and inv(A)^T all equal, which would hide a mix-up. Every case here therefore uses a grid
- *  spacing other than 1 mm, and the oblique case adds a flipped, rotated, anisotropic orientation.
+ *  spacing other than 1 mm, and the oblique cases add a flipped, rotated, anisotropic orientation,
+ *  stored once in the sform and once in the qform only.
  *
- *  Both platforms sharing the same wrong convention would still pass here: the finite-difference
- *  test (reg_test_jacobianPenalty) checks the CPU gradient against its value, and the folding cases
- *  below check that the correction raises the folded determinants.
+ *  Both platforms sharing the same wrong convention would still pass here: reg_test_jacobianPenalty
+ *  checks the CPU gradient and the CPU folding-correction direction against finite differences.
 **/
 
 class JacobianPenaltyTest {
@@ -38,15 +38,25 @@ protected:
         return m;
     }
 
-    static NiftiImage MakeReference(int dim, bool oblique) {
+    // The oblique orientation is stored either in the sform or, with sform_code 0, in the qform only,
+    // which both platforms read when the grid has no sform
+    enum class Geometry { Axial, Oblique, ObliqueQform };
+    static constexpr Geometry Geometries[] = { Geometry::Axial, Geometry::Oblique, Geometry::ObliqueQform };
+    static const char* GeometryName(Geometry geometry) {
+        return geometry == Geometry::Axial ? "axial" : geometry == Geometry::Oblique ? "oblique" : "oblique qform";
+    }
+
+    static NiftiImage MakeReference(int dim, Geometry geometry) {
         constexpr NiftiImage::dim_t size = 12;
         vector<NiftiImage::dim_t> refDim(static_cast<size_t>(dim), size);
         NiftiImage reference(refDim, NIFTI_TYPE_FLOAT32);
-        if (oblique) {
+        if (geometry == Geometry::Oblique) {
             setSform(reference, ObliqueSform(dim));
             reference->dx = reference->pixdim[1] = 1.4f;
             reference->dy = reference->pixdim[2] = 0.8f;
             reference->dz = reference->pixdim[3] = dim == 3 ? 1.9f : 1.f;
+        } else if (geometry == Geometry::ObliqueQform) {
+            setQform(reference, ObliqueSform(dim));
         } else {
             setIdentitySform(reference);
         }
@@ -67,8 +77,8 @@ public:
         Platform platformCuda(PlatformType::Cuda);
 
         for (const int dim : { 2, 3 }) {
-            for (const bool oblique : { false, true }) {
-                NiftiImage reference = MakeReference(dim, oblique);
+            for (const Geometry geometry : Geometries) {
+                NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
                 // Grid spacing 2.5 voxels, so that A, inv(A) and inv(A)^T all differ
                 NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
@@ -77,7 +87,7 @@ public:
                     cpgPtr[j] = static_cast<float>(cpgPtr[j]) + distr(gen);
 
                 for (const bool approx : { true, false }) {
-                    const std::string testName = std::to_string(dim) + "D " + (oblique ? "oblique" : "axial") +
+                    const std::string testName = std::to_string(dim) + "D " + GeometryName(geometry) +
                                                  (approx ? " approx" : " exact");
 
                     NiftiImage referenceCpu(reference), referenceCuda(reference);
@@ -110,8 +120,8 @@ public:
         // Folding correction: one control point is pushed past its neighbour along x, which folds the
         // transformation around it
         for (const int dim : { 2, 3 }) {
-            for (const bool oblique : { false, true }) {
-                NiftiImage reference = MakeReference(dim, oblique);
+            for (const Geometry geometry : Geometries) {
+                NiftiImage reference = MakeReference(dim, geometry);
                 NiftiImage floating(reference);
                 NiftiImage controlPointGrid = CreateControlPointGrid(reference, 2.5f);
                 const auto nx = controlPointGrid->nx, ny = controlPointGrid->ny, nz = controlPointGrid->nz;
@@ -125,7 +135,7 @@ public:
                 }
 
                 for (const bool approx : { true, false }) {
-                    const std::string testName = std::to_string(dim) + "D " + (oblique ? "oblique" : "axial") +
+                    const std::string testName = std::to_string(dim) + "D " + GeometryName(geometry) +
                                                  (approx ? " approx" : " exact") + " folding";
                     NiftiImage referenceCpu(reference), referenceCuda(reference);
                     NiftiImage floatingCpu(floating), floatingCuda(floating);
