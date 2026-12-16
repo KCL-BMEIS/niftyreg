@@ -672,15 +672,11 @@ int main(int argc, char **argv) {
             if (affine2Trans != nullptr) {
                 NR_INFO("Transformation 2 is an affine parametrisation:");
                 NR_INFO(param->input2TransName);
-                // The field is created using the previous image space
-                output2TransImage = nifti_copy_nim_info(output1TransImage);
-                output2TransImage->intent_code = NIFTI_INTENT_VECTOR;
-                memset(output2TransImage->intent_name, 0, 16);
-                strcpy(output2TransImage->intent_name, "NREG_TRANS");
-                output2TransImage->intent_p1 = DEF_FIELD;
-                output2TransImage->data = calloc(output2TransImage->nvox, output2TransImage->nbyper);
-                reg_affine_getDeformationField(affine2Trans, output2TransImage);
-                reg_defField_compose(output2TransImage, output1TransImage, nullptr);
+                // An affine is defined everywhere, so it is applied to each position of the first field.
+                // Sampling it on the first field's grid and looking it up there slides the edge value across
+                // for every position the first transformation sends outside that grid, which drops the
+                // affine's rotation and scale for that part of the position.
+                reg_affine_getDeformationField(affine2Trans, output1TransImage, true);
             } else {
                 switch (Round<int>(input2TransImage->intent_p1)) {
                 case LIN_SPLINE_GRID:
@@ -844,12 +840,11 @@ int main(int argc, char **argv) {
             // Create a deformation field from in the input transformation
             deformationFieldImage = nifti_copy_nim_info(inputTransformationImage);
         }
-        // Allocate the deformation field
-        deformationFieldImage->data = malloc(deformationFieldImage->nvox * deformationFieldImage->nbyper);
-        // Fill the deformation field
-        if (affineTransformation != nullptr) {
-            reg_affine_getDeformationField(affineTransformation, deformationFieldImage);
-        } else if (inputTransformationImage != nullptr) {
+        // Allocate and fill the deformation field. An affine needs none: it is defined everywhere and is applied
+        // to the landmarks directly, the reference image only giving their dimensionality
+        if (affineTransformation == nullptr)
+            deformationFieldImage->data = malloc(deformationFieldImage->nvox * deformationFieldImage->nbyper);
+        if (affineTransformation == nullptr && inputTransformationImage != nullptr) {
             switch (Round<int>(inputTransformationImage->intent_p1)) {
             case DEF_FIELD:
                 NR_INFO("The specified transformation is a deformation field:");
@@ -915,8 +910,6 @@ int main(int argc, char **argv) {
         }
         deformationFieldImage->intent_p1 = DEF_FIELD;
         deformationFieldImage->intent_p2 = 0;
-        // Free all allocated input
-        if (affineTransformation != nullptr) free(affineTransformation);
         // Read the landmark file
         std::pair<size_t, size_t> inputMatrixSize = reg_tool_sizeInputMatrixFile(param->inputLandmarkName);
         size_t landmarkNumber = inputMatrixSize.first;
@@ -932,21 +925,36 @@ int main(int argc, char **argv) {
             return EXIT_FAILURE;
         }
         float **allLandmarks = reg_tool_ReadMatrixFile<float>(param->inputLandmarkName, landmarkNumber, n);
-        // Allocate a deformation field to store the landmark position
-        nifti_image *landmarkImage = nifti_copy_nim_info(deformationFieldImage);
-        landmarkImage->ndim = landmarkImage->dim[0] = 5;
-        landmarkImage->nx = landmarkImage->dim[1] = 1;
-        landmarkImage->ny = landmarkImage->dim[2] = 1;
-        landmarkImage->nz = landmarkImage->dim[3] = 1;
-        landmarkImage->nvox = NiftiImage::calcVoxelNumber(landmarkImage, landmarkImage->ndim);
-        landmarkImage->data = malloc(landmarkImage->nvox * landmarkImage->nbyper);
-        float *landmarkImagePtr = static_cast<float *>(landmarkImage->data);
-        for (size_t l = 0, index = 0; l < landmarkNumber; ++l) {
-            for (size_t i = 0; i < n; ++i)
-                landmarkImagePtr[i] = allLandmarks[l][i];
-            reg_defField_compose(deformationFieldImage, landmarkImage, nullptr);
-            for (size_t i = 0; i < n; ++i)
-                allLandmarks[l][i] = landmarkImagePtr[i];
+        nifti_image *landmarkImage = nullptr;
+        if (affineTransformation != nullptr) {
+            // Looking a landmark up in a field sampled on the reference grid slides the edge value across for a
+            // landmark outside that grid, which drops the affine's rotation and scale for the part of the
+            // position beyond the grid
+            for (size_t l = 0; l < landmarkNumber; ++l) {
+                double position[3] = { allLandmarks[l][0], allLandmarks[l][1], n == 3 ? allLandmarks[l][2] : 0. };
+                double warped[3];
+                Mat44Mul(*affineTransformation, position, warped);
+                for (size_t i = 0; i < n; ++i)
+                    allLandmarks[l][i] = static_cast<float>(warped[i]);
+            }
+            free(affineTransformation);
+        } else {
+            // Allocate a deformation field to store the landmark position
+            landmarkImage = nifti_copy_nim_info(deformationFieldImage);
+            landmarkImage->ndim = landmarkImage->dim[0] = 5;
+            landmarkImage->nx = landmarkImage->dim[1] = 1;
+            landmarkImage->ny = landmarkImage->dim[2] = 1;
+            landmarkImage->nz = landmarkImage->dim[3] = 1;
+            landmarkImage->nvox = NiftiImage::calcVoxelNumber(landmarkImage, landmarkImage->ndim);
+            landmarkImage->data = malloc(landmarkImage->nvox * landmarkImage->nbyper);
+            float *landmarkImagePtr = static_cast<float *>(landmarkImage->data);
+            for (size_t l = 0, index = 0; l < landmarkNumber; ++l) {
+                for (size_t i = 0; i < n; ++i)
+                    landmarkImagePtr[i] = allLandmarks[l][i];
+                reg_defField_compose(deformationFieldImage, landmarkImage, nullptr);
+                for (size_t i = 0; i < n; ++i)
+                    allLandmarks[l][i] = landmarkImagePtr[i];
+            }
         }
         // Save the update landmark positions
         reg_tool_WriteMatrixFile(param->outputTransName, allLandmarks, landmarkNumber, n);

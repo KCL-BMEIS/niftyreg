@@ -450,3 +450,85 @@ TEST_CASE("reg_f3d warns that -fmask needs -vel", "[apps][validation]") {
         }
     }
 }
+
+TEST_CASE("reg_transform -comp applies an affine after a transformation that leaves the reference grid", "[apps][transform]") {
+    // Trans3(x) = Trans2(Trans1(x)) wherever Trans1 sends x. An affine second transformation used to be sampled on
+    // the reference grid and looked up at Trans1(x): outside that grid the look-up slides the edge value across,
+    // which keeps the affine's translation and drops its rotation and scale. A first transformation that moves
+    // the grid away, as one into a scanner's world does, was therefore composed wrongly
+    const ScratchDir scratch;
+    NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+    setIdentitySform(reference);
+    const std::string ref = scratch.File("ref.nii");
+    reg_io_WriteImageFile(reference, ref.c_str());
+    // Trans1 moves every voxel about 180 mm away; Trans2 turns by 90 degrees about z and shifts
+    const std::string first = scratch.File("first.txt"), second = scratch.File("second.txt");
+    { std::ofstream file(first); file << "1 0 0 150\n0 1 0 -90\n0 0 1 40\n0 0 0 1\n"; }
+    { std::ofstream file(second); file << "0 -1 0 7\n1 0 0 -3\n0 0 1 5\n0 0 0 1\n"; }
+    // Trans1 as a field: two affine files would be multiplied without going through a field at all
+    const std::string field = scratch.File("field.nii"), out = scratch.File("out.nii");
+    RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-def", first, field }), field);
+    RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-comp", field, second, out }), out);
+
+    const NiftiImage composed = reg_io_ReadImageFile(out.c_str());
+    REQUIRE(composed->datatype == NIFTI_TYPE_FLOAT32);
+    const size_t volume = composed.nVoxelsPerVolume();
+    const float *position = static_cast<const float*>(composed->data);
+    size_t index = 0;
+    for (int k = 0; k < 12; ++k)
+        for (int j = 0; j < 12; ++j)
+            for (int i = 0; i < 12; ++i, ++index) {
+                INFO("voxel (" << i << "," << j << "," << k << ")");
+                // Trans1(x) = (i + 150, j - 90, k + 40), and Trans2(x, y, z) = (-y + 7, x - 3, z + 5)
+                REQUIRE(std::abs(position[index] - (97.f - j)) < 1e-3f);
+                REQUIRE(std::abs(position[volume + index] - (i + 147.f)) < 1e-3f);
+                REQUIRE(std::abs(position[2 * volume + index] - (k + 45.f)) < 1e-3f);
+            }
+}
+
+TEST_CASE("reg_transform -land applies an affine to landmarks outside the reference grid", "[apps][transform]") {
+    // An affine is defined everywhere, so a landmark does not have to lie in the reference image. The landmarks
+    // used to be looked up in a field sampled on the reference grid: outside that grid the look-up slides the edge
+    // value across, which keeps the affine's translation and drops its rotation and scale
+    const ScratchDir scratch;
+    // A quarter turn about z and a shift: (x, y, z) -> (-y + 7, x - 3, z + 5)
+    const std::string affine = scratch.File("affine.txt");
+    { std::ofstream file(affine); file << "0 -1 0 7\n1 0 0 -3\n0 0 1 5\n0 0 0 1\n"; }
+    const std::string ref = scratch.File("ref.nii"), landmarks = scratch.File("landmarks.txt");
+    const std::string warped = scratch.File("warped.txt");
+
+    SECTION("3D") {
+        NiftiImage reference({ 12, 12, 12 }, NIFTI_TYPE_FLOAT32);
+        setIdentitySform(reference);
+        reg_io_WriteImageFile(reference, ref.c_str());
+        // One landmark inside the 12 mm grid, two far outside it
+        { std::ofstream file(landmarks); file << "5 4 3\n150 -90 40\n-200 310 -75\n"; }
+        RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-land", affine, landmarks, warped }), warped);
+        std::ifstream result(warped);
+        const float expected[3][3] = { { 3.f, 2.f, 8.f }, { 97.f, 147.f, 45.f }, { -303.f, -203.f, -70.f } };
+        for (const auto& want : expected) {
+            float x = 0, y = 0, z = 0;
+            result >> x >> y >> z;
+            INFO("expected (" << want[0] << "," << want[1] << "," << want[2] << "), got (" << x << "," << y << "," << z << ")");
+            REQUIRE(std::abs(x - want[0]) < 1e-3f);
+            REQUIRE(std::abs(y - want[1]) < 1e-3f);
+            REQUIRE(std::abs(z - want[2]) < 1e-3f);
+        }
+    }
+    SECTION("2D") {
+        NiftiImage reference({ 16, 16 }, NIFTI_TYPE_FLOAT32);
+        setIdentitySform(reference);
+        reg_io_WriteImageFile(reference, ref.c_str());
+        { std::ofstream file(landmarks); file << "5 4\n150 -90\n"; }
+        RequireCompleted(Run(scratch, "reg_transform", { "-ref", ref, "-land", affine, landmarks, warped }), warped);
+        std::ifstream result(warped);
+        const float expected[2][2] = { { 3.f, 2.f }, { 97.f, 147.f } };
+        for (const auto& want : expected) {
+            float x = 0, y = 0;
+            result >> x >> y;
+            INFO("expected (" << want[0] << "," << want[1] << "), got (" << x << "," << y << ")");
+            REQUIRE(std::abs(x - want[0]) < 1e-3f);
+            REQUIRE(std::abs(y - want[1]) < 1e-3f);
+        }
+    }
+}
